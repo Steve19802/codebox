@@ -6,12 +6,16 @@ A bash script that runs OpenCode in a Docker container. It dynamically mounts yo
 ## Features
 
 - **Run from anywhere** - Launch OpenCode from any project directory with automatic mounting
-- **Isolated workspace** - Only your current directory and OpenCode data directories are mounted into the container
+- **Isolated workspace** - Of your files, only the current directory is mounted; the rest are tool data directories (see [Volume Mounts](#volume-mounts))
+- **Hide workspace paths** - Keep secrets or private data out of the container with `--exclude` or `.codeboxignore` (see [Hiding Workspace Paths](#hiding-workspace-paths))
 - **Easy updates** - Update to the latest OpenCode version with `--update`
 - **Persistent data and state** - Auth tokens, history, and session data persist across container restarts
 - **Dynamic UID/GID matching** - Automatic detection ensures seamless file permissions without manual configuration
 - **Multi-architecture support** - Works on ARM64 (Apple Silicon, ARM servers) and x86_64
-- **Non-root container security** - Runs as non-root user with dropped capabilities and privilege restrictions
+- **Non-root container security** - Runs as non-root user with dropped capabilities and privilege restrictions (with `ENABLE_DOCKER=true`, Sysbox isolation is used instead)
+- **Docker inside CodeBox** - Optional private Docker daemon under the Sysbox runtime, without access to the host's Docker (see [Sysbox Runtime](#sysbox-runtime-and-docker-inside-codebox))
+- **Agent-to-agent prompts** - Instances on a Docker network can send prompts to each other with `codebox-send` (see [`--expose`](#agent-to-agent-prompts---expose))
+- **Audited file sharing** - Instances on a Docker network share files through an exchange that logs every access (see [Sharing Files](#sharing-files-between-instances))
 - **OAuth authentication support** - Built-in port forwarding for OpenAI and GitHub Copilot sign-in
 - **Customizable config directory** - Mount your own OpenCode config for dotfiles integration
 - **Bash debug mode** - Open an interactive shell for troubleshooting with `--bash`
@@ -124,7 +128,7 @@ codebox --continue
 
 ```bash
 # Update the Docker image to latest OpenCode version
-codebox --upgrade
+codebox --update
 
 # Launch Antigravity CLI (agy) instead of OpenCode
 codebox --agy
@@ -149,7 +153,7 @@ codebox --exclude secrets --exclude .env
 codebox -h
 
 # Combined options
-codebox --upgrade --version
+codebox --update --version
 ```
 
 ### Complete Options Reference
@@ -159,7 +163,7 @@ codebox --upgrade --version
 📦 codebox - OpenCode Docker Launcher
 ---------------------------------------------------------------
 Usage: codebox [options] [tool-arguments]
-
+       codebox exchange status|stop [NET]|audit [--net NET] [--alias A] [--name TEXT] [--json]
 Options:
   -n, --name NAME    Use NAME as the container root directory (temporary override)
   -u, --update       Rebuild docker and update OpenCode before starting container
@@ -173,7 +177,7 @@ Options:
       --standalone   Start OpenCode v2 with --standalone (overrides OPENCODE_V2_STANDALONE)
       --no-standalone  Start OpenCode v2 without --standalone (overrides OPENCODE_V2_STANDALONE)
   -e, --expose       Let other codebox instances on PROJECT_NETWORK send prompts to this one (v2)
-      --alias NAME   Network name of an exposed instance (default: workspace folder name)
+      --alias NAME   Name of this instance on PROJECT_NETWORK (default: workspace folder name)
       --exclude PATH Hide a workspace file or folder from the container (repeatable;
                      also read from <workspace>/.codeboxignore)
   -f, --force        Continue even in protected directories
@@ -184,6 +188,8 @@ Channel  (set OPENCODE_CHANNEL in .env): v1 = stable (default), v2 = beta
 v2 start (set OPENCODE_V2_STANDALONE in .env): false (default) or true
 Runtime  (set CODEBOX_RUNTIME in .env): default runc, or sysbox-runc
 Docker   (set ENABLE_DOCKER in .env): isolated Docker inside codebox (runs under sysbox-runc)
+Exchange (set EXCHANGE_ENABLED in .env): file sharing on PROJECT_NETWORK, true (default) or false
+         manage it with: codebox exchange status|stop [NET]|audit
 ---------------------------------------------------------------
 ```
 
@@ -192,7 +198,7 @@ Any additional arguments not recognized by codebox are passed directly to the la
 ```bash
 codebox --version            # Passed to OpenCode
 codebox --continue           # Passed to OpenCode
-codebox --upgrade --version  # --upgrade for codebox, --version for OpenCode
+codebox --update --version  # --update for codebox, --version for OpenCode
 ```
 
 ### Container Path Structure
@@ -262,8 +268,12 @@ certs/**/*.key
 The `codebox` function:
 - Runs from **any directory** (mounts current directory dynamically)
 - Auto-detects your **UID/GID** for correct file permissions
-- Auto-rebuilds when UID/GID or CODEBOX_NAME changes
+- Auto-rebuilds the image when a build-time setting changes: UID/GID, `CODEBOX_NAME`, `OPENCODE_CHANNEL`,
+  `ENABLE_AGY`, `ENABLE_CLAUDE_CLI`, `CLAUDE_CODE_VERSION`, `ENABLE_DOCKER`, `ENABLE_SNAKEMAKE_STACK`,
+  `SNAKEMAKE_VERSION`, or the codebox scripts baked into the image. Other build settings, such as
+  `DOCKER_PACKAGES` and `OPENCODE_VERSION`, take effect after `codebox --update`
 - Mounts your OpenCode config, auth, and history
+- Refuses to run in protected directories unless `--force` is given (see [Protected Directories](#protected-directories))
 - Checks for `.env` file and guides you if missing
 
 ## OpenCode Directories
@@ -275,7 +285,7 @@ OpenCode uses several directories for different purposes:
 | `~/.config/opencode` | **Config**: Settings, agents, etc | Optional host mount |
 | `~/.local/share/opencode` | **Data**: Auth tokens, logs, session data | Mounted from host |
 | `~/.local/state/opencode` | **State**: History, UI state, Favorites | Mounted from host |
-| `~/.cache/opencode` | **Cache**: Temporary files, downloads | Container only |
+| `~/.cache/opencode` | **Cache**: Temporary files, downloads | Mounted from host |
 | `/usr/local/bin/opencode` | **Binary**: OpenCode executable | Container only |
 
 When `OPENCODE_CHANNEL=v2`, the data, state, and cache directories use an `opencode2` suffix on the host
@@ -292,17 +302,28 @@ codebox uninstall --dry-run
 
 ### Volume Mounts
 
-When you run `codebox`, these directories are mounted into the container:
+When you run `codebox`, these directories are mounted into the container (with `OPENCODE_CHANNEL=v2`, the
+OpenCode host directories use the `opencode2` suffix described above). `dev` is the default container user; set
+`USERNAME` in `.env` to change it (the host shell's `USERNAME` is ignored):
 
 | Host | Container | Purpose |
 |------|-----------|---------|
 | Current directory | `/${CODEBOX_NAME}/hostname/dirname` | Your project files (dynamic) |
 | Empty read-only mounts | Paths from `--exclude` / `.codeboxignore` | [Hidden workspace paths](#hiding-workspace-paths) |
-| [`HOST_OPENCODE_CONFIG_DIR`](#opencode-config-directory) | `/home/dev/.config/opencode` | Settings, preferences |
-| `~/.local/share/opencode` | `/home/dev/.local/share/opencode` | Auth tokens, logs |
-| `~/.local/state/opencode` | `/home/dev/.local/state/opencode` | History, state |
+| `.codeboxignore` (read-only) | `/${CODEBOX_NAME}/hostname/dirname/.codeboxignore` | Only when the file exists |
+| [`HOST_OPENCODE_CONFIG_DIR`](#opencode-config-directory) | `/home/dev/.config/opencode` | Settings, preferences (only when set) |
+| `~/.local/share/opencode` | `/home/dev/.local/share/opencode` | Auth tokens, logs, session database |
+| `~/.local/state/opencode` | `/home/dev/.local/state/opencode` | History, state (v1) |
+| `~/.local/state/opencode2/instances/<folder>-<checksum>` | `/home/dev/.local/state/opencode` | Per-workspace state (v2, see [Multiple instances](#opencode-v2-beta)); `locks/` stays shared |
+| `~/.cache/opencode` | `/home/dev/.cache/opencode` | Cache |
+| `~/.gemini` | `/home/dev/.gemini` | agy settings, history, auth (only with `--agy`) |
 | `~/.claude` | `/home/dev/.claude` | Claude Code config, credentials, sessions (only when `ENABLE_CLAUDE_CLI=true`) |
-| `~/.claude.json` | `/home/dev/.claude.json` | Claude Code app state/onboarding (only when `ENABLE_CLAUDE_CLI=true`) |
+| `~/.claude.json` | `/home/dev/.claude.json` | Claude Code app state/onboarding (only when `ENABLE_CLAUDE_CLI=true`; not used with a [custom config directory](#claude-code-cli)) |
+| Wayland socket, `/tmp/.X11-unix`, X11 cookie | Same paths / `/tmp/.codebox.Xauthority` | [Clipboard](#clipboard) (per `DISPLAY_FORWARDING`) |
+| Docker volume `DOCKER_DATA_VOLUME` | `/var/lib/docker` | Inner Docker data (only with `ENABLE_DOCKER=true` and the volume set) |
+
+The exchange folder (`~/.local/share/codebox/exchange/<network>/`) is mounted only into the exchange container,
+never into agent containers. Set `SHOW_MOUNTS=false` in `.env` to hide the mount list printed at startup.
 
 ## Configuration
 
@@ -314,6 +335,9 @@ Edit `.env` (or wherever you cloned the repository) and add API keys for your ch
 ANTHROPIC_API_KEY=your_key
 OPENAI_API_KEY=your_key
 ```
+
+`.env.example` lists the other supported provider keys (Gemini/Google, Groq, Mistral, DeepSeek, Cohere,
+Perplexity, OpenCode Zen).
 
 
 ### OAuth & Provider Authentication
@@ -372,7 +396,7 @@ CodeBox can launch [Google's Antigravity CLI](https://antigravity.google) (`agy`
 ENABLE_AGY=true
 ```
 
-The first run of `codebox` will detect the change and rebuild the image with `agy` installed to `/usr/local/bin`. Self-updates are disabled (`AGY_CLI_DISABLE_AUTO_UPDATE=true`), so the version is pinned at build time — rebuild with `codebox --upgrade` to update it.
+The first run of `codebox` will detect the change and rebuild the image with `agy` installed to `/usr/local/bin`. Self-updates are disabled (`AGY_CLI_DISABLE_AUTO_UPDATE=true`), so the version is pinned at build time — rebuild with `codebox --update` to update it.
 
 **Launch agy** — either pass the flag per invocation:
 
@@ -509,6 +533,35 @@ GIT_COMMITTER_NAME="Your Name"
 GIT_COMMITTER_EMAIL="your.email@example.com"
 ```
 
+### Extra Packages and Optional Stacks
+
+Add Ubuntu packages to the image with `DOCKER_PACKAGES` (space-separated). Changing it does not trigger a rebuild
+on its own; run `codebox --update` afterwards.
+
+```bash
+DOCKER_PACKAGES=tree vim wget unzip
+```
+
+Set `ENABLE_SNAKEMAKE_STACK=true` to install micromamba and create a `snk` environment with Snakemake and mamba
+(from conda-forge and bioconda). `SNAKEMAKE_VERSION` sets the minimum Snakemake version (default: `8.30`).
+Changing either setting rebuilds the image on the next run.
+
+```bash
+ENABLE_SNAKEMAKE_STACK=true
+SNAKEMAKE_VERSION=8.30
+```
+
+### Protected Directories
+
+`codebox` refuses to start in your home directory itself or anywhere outside it, because the whole current
+directory is mounted into the container. Rerun with `--force` to continue anyway. Add more directories with
+`PROTECTED_DIRS` (colon-separated absolute paths). Only the listed directories themselves are protected, not
+their subdirectories.
+
+```bash
+PROTECTED_DIRS="/home/you/important:/home/you/production"
+```
+
 ## OpenCode v2 (beta)
 
 CodeBox can install either the stable **v1** channel or the **v2** beta channel. Both use the same `opencode`
@@ -521,7 +574,7 @@ OPENCODE_CHANNEL=v2
 ```
 
 The channel is baked into the image. Switching it is detected on the next run and rewrites the image
-automatically (or force it with `codebox --upgrade`).
+automatically (or force it with `codebox --update`).
 
 **Data isolation:** v2 writes to `~/.local/share/opencode2`, `~/.local/state/opencode2`, and
 `~/.cache/opencode2` on the host, mounted to the standard container paths. This prevents v2 from mutating the
@@ -646,7 +699,8 @@ How it works:
   It runs from the codebox image as your user, with no capabilities, a read-only root filesystem and no
   published port.
 - **Identity:** every instance on a network has an alias: `--alias NAME`, or the workspace folder name
-  (lowercased; `-2`, `-3`, … is appended when it is taken). Each launch gets a random token that only that
+  (lowercased; `-2`, `-3`, … is appended when it is taken, except for `--expose` instances, which refuse to
+  start instead so peers always reach the alias they expect). Each launch gets a random token that only that
   container and the exchange know, so the audit log records who did what, and an instance can only publish under
   its own alias (`projb/…`). Every instance on the network can read every file.
 - **Versions:** publishing an existing name creates a new version; versions are never overwritten. Each one is
@@ -673,10 +727,10 @@ the session history), and agents with internet access can use outside services.
 To update to the latest version of the currently selected channel:
 
 ```bash
-codebox --upgrade
+codebox --update
 ```
 
-`--upgrade` rebuilds with `--pull --no-cache`, so it also picks up a new `latest` release for whichever channel
+`--update` rebuilds with `--pull --no-cache`, so it also picks up a new `latest` release for whichever channel
 `OPENCODE_CHANNEL` is set to.
 
 ## Troubleshooting
@@ -767,6 +821,9 @@ The setup automatically adapts to each system's UID/GID:
 - `codebox-send` - Send a prompt to an exposed instance ([agent-to-agent prompts](#agent-to-agent-prompts---expose))
 - `codebox-put`, `codebox-get`, `codebox-ls` - Share files through the exchange ([sharing files](#sharing-files-between-instances))
 - `exchange.py` - The exchange service
+- `wl-paste` - Clipboard helper installed into the image at `~/.local/bin/wl-paste`
+- `dotfiles/` - Shell configuration copied into the image (`docker.bashrc`)
+- `config.opencode.example/` - Example OpenCode config directory ([details](#opencode-config-directory))
 - `.env.example` - Environment template
 - `.env` - Your config (git-ignored, create from .env.example)
 - `README.md` - This file
@@ -774,12 +831,16 @@ The setup automatically adapts to each system's UID/GID:
 
 ## Security
 
-- Runs as non-root user (UID/GID matches your host user)
+- Runs as non-root user (UID/GID matches your host user), with all capabilities dropped and `no-new-privileges`
+  (except with `ENABLE_DOCKER=true`, where Sysbox maps the container's root to an unprivileged host user)
 - Optional [Sysbox runtime](#sysbox-runtime-and-docker-inside-codebox) for a private Docker daemon isolated from the host
 - `.env` file excluded from git
 - Workspace files and folders can be [hidden from the container](#hiding-workspace-paths)
 - Files are shared between instances only through an [audited exchange](#sharing-files-between-instances) that agents cannot bypass
-- No sensitive data in container
+- No host Docker socket and no published ports (except `127.0.0.1:1455` with `--oauth`)
+- **Secrets are visible inside the container:** every variable in `.env` (API keys, `OPENCODE_SERVER_PASSWORD`)
+  is passed to the container as an environment variable, and the mounted tool directories hold auth tokens. The
+  agent and anything it runs can read them; keep `.env` to the credentials the container actually needs
 
 ## Resources
 
