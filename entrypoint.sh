@@ -1,6 +1,35 @@
 #!/bin/bash
 set -e
 
+# Docker-in-Docker (ENABLE_DOCKER=true under Sysbox): codebox.sh starts the
+# container as root so a private Docker daemon can run here, isolated from the
+# host daemon. Start it, then re-run this script as the non-root user.
+if [ "${CODEBOX_DOCKERD:-}" = "1" ] && [ "$(id -u)" = "0" ]; then
+    dockerd_log=/var/log/codebox-dockerd.log
+    dockerd > "$dockerd_log" 2>&1 &
+    dockerd_pid=$!
+    dockerd_ready=false
+    for _ in $(seq 1 150); do
+        if ! kill -0 "$dockerd_pid" 2>/dev/null; then
+            break
+        fi
+        if docker info >/dev/null 2>&1; then
+            dockerd_ready=true
+            break
+        fi
+        sleep 0.2
+    done
+    if [ "$dockerd_ready" != true ]; then
+        echo "⚠️  Warning: Docker daemon did not start; 'docker' will be unavailable. Last log lines:" >&2
+        tail -n 20 "$dockerd_log" >&2 || true
+    fi
+    user="${CODEBOX_USER:-dev}"
+    export HOME="$(getent passwd "$user" | cut -d: -f6)"
+    export USER="$user" LOGNAME="$user"
+    unset CODEBOX_DOCKERD
+    exec setpriv --reuid "$(id -u "$user")" --regid "$(id -g "$user")" --init-groups -- "$0" "$@"
+fi
+
 # OpenCode removes OPENCODE_SERVER_PASSWORD from the shells it starts for the
 # agent, so keep a private copy for codebox-send. It lives in the container's
 # filesystem (not a host mount) and disappears with the container.
@@ -24,6 +53,11 @@ if [ "${CODEBOX_MODE:-opencode}" = "agy" ] && command -v agy >/dev/null 2>&1; th
     echo "---------------------------------------------------------------"
     echo ""
     exec agy "$@"
+fi
+
+# Launch Claude Code when codebox.sh routes it through this script (Docker mode)
+if [ "${CODEBOX_MODE:-opencode}" = "claude" ]; then
+    exec claude "$@"
 fi
 
 # Show loading message for OpenCode mode

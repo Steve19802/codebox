@@ -177,6 +177,8 @@ Options:
 Launcher (set DEFAULT_LAUNCHER in .env): opencode (default), agy, claude
 Channel  (set OPENCODE_CHANNEL in .env): v1 = stable (default), v2 = beta
 v2 start (set OPENCODE_V2_STANDALONE in .env): false (default) or true
+Runtime  (set CODEBOX_RUNTIME in .env): default runc, or sysbox-runc
+Docker   (set ENABLE_DOCKER in .env): isolated Docker inside codebox (runs under sysbox-runc)
 ---------------------------------------------------------------
 ```
 
@@ -396,6 +398,35 @@ DEFAULT_LAUNCHER=claude
 ```bash
 codebox --claude --claude-config ~/.claude-work
 ```
+
+### Sysbox Runtime and Docker Inside CodeBox
+
+CodeBox can run under the [Sysbox](https://github.com/nestybox/sysbox) container runtime, and with it run its own Docker daemon. The agent can then build images and run containers without access to the host Docker daemon: it never sees the host's containers, images or socket.
+
+1. Install Sysbox on the host and check that Docker lists it:
+
+   ```bash
+   docker info --format '{{range $name, $_ := .Runtimes}}{{println $name}}{{end}}'
+   ```
+
+2. Configure `.env`:
+
+   ```bash
+   ENABLE_DOCKER=true   # implies CODEBOX_RUNTIME=sysbox-runc
+   # Optional: keep pulled images and build cache between sessions
+   DOCKER_DATA_VOLUME=codebox-docker
+   ```
+
+3. Run `codebox` (the image is rebuilt with Docker Engine, buildx and compose installed).
+
+How it works:
+
+- `CODEBOX_RUNTIME` alone only changes the runtime (`docker run --runtime`); you can use Sysbox without `ENABLE_DOCKER`. It can also be set from the shell: `CODEBOX_RUNTIME=sysbox-runc codebox`.
+- With `ENABLE_DOCKER=true`, the container starts as root, `entrypoint.sh` starts `dockerd` (log: `/var/log/codebox-dockerd.log`), and then runs the tool as your normal user, who is in the `docker` group. Sysbox maps the container's root to an unprivileged host user, so `--cap-drop ALL` and `no-new-privileges` are not applied in this mode. No `--privileged` container and no host socket mount are used.
+- `ENABLE_DOCKER=true` always runs under Sysbox: if `CODEBOX_RUNTIME` is unset it defaults to `sysbox-runc`, and any other runtime is refused.
+- `ENABLE_DOCKER` can also be set from the shell, which takes precedence over `.env`: `ENABLE_DOCKER=true codebox`. Each setting has its own image (`opencode-dev:latest` without Docker, `opencode-dev:docker` with it), so switching between runs does not rebuild. Each image is built the first time it is needed. `codebox --update` rebuilds only the image for the current setting; to update both, run it once with each setting.
+- Without `DOCKER_DATA_VOLUME`, the inner daemon's images and containers are discarded when codebox exits. A data volume can be used by only one running codebox at a time.
+- Inner containers can bind-mount paths from inside codebox, such as the workspace (`$PWD`).
 
 ### Timezone
 
@@ -645,6 +676,7 @@ The setup automatically adapts to each system's UID/GID:
 ## Security
 
 - Runs as non-root user (UID/GID matches your host user)
+- Optional [Sysbox runtime](#sysbox-runtime-and-docker-inside-codebox) for a private Docker daemon isolated from the host
 - `.env` file excluded from git
 - No sensitive data in container
 

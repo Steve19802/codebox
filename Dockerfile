@@ -13,6 +13,8 @@
 #   - ENABLE_AGY: Install the Antigravity CLI (agy) alongside opencode (default: false)
 #   - ENABLE_CLAUDE_CLI: Install Anthropic's Claude Code CLI (default: false)
 #   - CLAUDE_CODE_VERSION: Claude Code channel/version: latest | stable | X.Y.Z (default: latest)
+#   - ENABLE_DOCKER: Install a Docker engine to run inside the container (needs the
+#                    Sysbox runtime at run time) (default: false)
 #
 # Usage:
 #   Use the provided codebox.sh script to build and run the container easily
@@ -39,6 +41,7 @@ ARG SNAKEMAKE_VERSION=8.30
 ARG ENABLE_AGY=false
 ARG ENABLE_CLAUDE_CLI=false
 ARG CLAUDE_CODE_VERSION=latest
+ARG ENABLE_DOCKER=false
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -117,6 +120,8 @@ ENV SNAKEMAKE_VERSION=${SNAKEMAKE_VERSION}
 ENV ENABLE_AGY=${ENABLE_AGY}
 ENV ENABLE_CLAUDE_CLI=${ENABLE_CLAUDE_CLI}
 ENV CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION}
+ENV ENABLE_DOCKER=${ENABLE_DOCKER}
+ENV CODEBOX_USER=${USERNAME}
 
 RUN \
     # Check if the GID already exists, if not create it
@@ -261,6 +266,32 @@ RUN if [ "${ENABLE_AGY}" = "true" ]; then \
 ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
 
 # ========================================
+# Install optional Docker engine (Docker-in-Docker)
+# The daemon is started by entrypoint.sh only when the container runs under
+# the Sysbox runtime, which isolates it from the host Docker daemon.
+# ========================================
+RUN if [ "${ENABLE_DOCKER}" = "true" ]; then \
+      install -m 0755 -d /etc/apt/keyrings \
+      && curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc \
+      && chmod a+r /etc/apt/keyrings/docker.asc \
+      && . /etc/os-release \
+      && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" \
+           > /etc/apt/sources.list.d/docker.list \
+      && apt-get update && apt-get install -y --no-install-recommends \
+        docker-ce \
+        docker-ce-cli \
+        containerd.io \
+        docker-buildx-plugin \
+        docker-compose-plugin \
+        iptables \
+      && rm -rf /var/lib/apt/lists/* \
+      && usermod -aG docker "$(getent passwd ${UID} | cut -d: -f1)" \
+      && docker --version; \
+    else \
+      echo "Skipping Docker engine install"; \
+    fi
+
+# ========================================
 # Switch to non-root user
 # ========================================
 USER ${USERNAME}
@@ -351,7 +382,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 # Revision of the scripts baked into the image (entrypoint.sh, codebox-send).
 # codebox.sh rebuilds the image when this differs from its CODEBOX_IMAGE_REV.
 # ========================================
-ENV CODEBOX_IMAGE_REV=2
+ENV CODEBOX_IMAGE_REV=4
 
 # ========================================
 # Set OpenCode as the entrypoint

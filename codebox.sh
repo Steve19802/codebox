@@ -53,7 +53,7 @@ read_env_value() {
 
 # Revision of the scripts baked into the image (must match the Dockerfile's
 # CODEBOX_IMAGE_REV); a mismatch triggers a rebuild so changes are picked up.
-CODEBOX_IMAGE_REV=2
+CODEBOX_IMAGE_REV=4
 
 # Fill the caller's DISPLAY_ARGS array with docker run arguments that forward
 # the host display session (used for clipboard access inside the container).
@@ -354,6 +354,8 @@ main() {
         echo "Launcher (set DEFAULT_LAUNCHER in .env): opencode (default), agy, claude"
         echo "Channel  (set OPENCODE_CHANNEL in .env): v1 = stable (default), v2 = beta"
         echo "v2 start (set OPENCODE_V2_STANDALONE in .env): false (default) or true"
+        echo "Runtime  (set CODEBOX_RUNTIME in .env): default runc, or sysbox-runc"
+        echo "Docker   (set ENABLE_DOCKER in .env): isolated Docker inside codebox (runs under sysbox-runc)"
         echo "---------------------------------------------------------------"
     fi
 
@@ -607,6 +609,60 @@ main() {
        docker network create $PROJECT_NETWORK_VALUE"
     fi
 
+    # Docker inside the container (ENABLE_DOCKER, build-time). The private
+    # daemon needs Sysbox, which isolates it from the host without --privileged.
+    # Priority: 1. ENABLE_DOCKER in the shell environment, 2. .env, 3. false
+    local ENABLE_DOCKER_VALUE="${ENABLE_DOCKER:-}"
+    if [ -z "$ENABLE_DOCKER_VALUE" ]; then
+        ENABLE_DOCKER_VALUE=$(read_env_value ENABLE_DOCKER)
+    fi
+    local ENABLE_DOCKER="${ENABLE_DOCKER_VALUE:-false}"
+    if [ "$ENABLE_DOCKER" != "true" ] && [ "$ENABLE_DOCKER" != "false" ]; then
+        exit_error "🛑 Error: ENABLE_DOCKER must be 'true' or 'false' (got: $ENABLE_DOCKER)"
+    fi
+    # Each variant has its own image, so switching ENABLE_DOCKER does not rebuild
+    local IMAGE_NAME="opencode-dev:latest"
+    if [ "$ENABLE_DOCKER" = "true" ]; then
+        IMAGE_NAME="opencode-dev:docker"
+    fi
+
+    # Container runtime. Priority: 1. CODEBOX_RUNTIME in the shell environment,
+    # 2. CODEBOX_RUNTIME in .env, 3. sysbox-runc when ENABLE_DOCKER=true,
+    # otherwise Docker's default runtime (runc)
+    local CODEBOX_RUNTIME_VALUE="${CODEBOX_RUNTIME:-}"
+    if [ -z "$CODEBOX_RUNTIME_VALUE" ]; then
+        CODEBOX_RUNTIME_VALUE=$(read_env_value CODEBOX_RUNTIME)
+    fi
+    if [ -z "$CODEBOX_RUNTIME_VALUE" ] && [ "$ENABLE_DOCKER" = "true" ]; then
+        CODEBOX_RUNTIME_VALUE="sysbox-runc"
+    fi
+    if [ "$ENABLE_DOCKER" = "true" ]; then
+        case "$CODEBOX_RUNTIME_VALUE" in
+            sysbox-runc*) ;;
+            *)
+                exit_error "🛑 Error: ENABLE_DOCKER=true requires the Sysbox runtime to stay isolated from the host (CODEBOX_RUNTIME is '$CODEBOX_RUNTIME_VALUE').
+   Unset CODEBOX_RUNTIME or set it to sysbox-runc."
+                ;;
+        esac
+    fi
+    if [ -n "$CODEBOX_RUNTIME_VALUE" ]; then
+        local DOCKER_RUNTIMES
+        DOCKER_RUNTIMES=$(docker info --format '{{range $name, $_ := .Runtimes}}{{println $name}}{{end}}' 2>/dev/null || true)
+        if ! grep -qxF "$CODEBOX_RUNTIME_VALUE" <<< "$DOCKER_RUNTIMES"; then
+            exit_error "🛑 Error: container runtime '$CODEBOX_RUNTIME_VALUE' is not registered with Docker.
+   Available runtimes: $(echo $DOCKER_RUNTIMES)
+   For Sysbox, install it from https://github.com/nestybox/sysbox and restart Docker."
+        fi
+    fi
+
+    local DOCKER_DATA_VOLUME=$(read_env_value DOCKER_DATA_VOLUME)
+    if [ "$ENABLE_DOCKER" = "true" ]; then
+        if [ -n "$DOCKER_DATA_VOLUME" ] && [ -n "$(docker ps -q --filter "volume=$DOCKER_DATA_VOLUME")" ]; then
+            exit_error "🛑 Error: Docker data volume '$DOCKER_DATA_VOLUME' (DOCKER_DATA_VOLUME) is in use by a running container.
+   A Docker daemon's data directory cannot be shared; stop the other codebox or unset DOCKER_DATA_VOLUME."
+        fi
+    fi
+
     # Exposed mode: OpenCode serves its API on the network so other codebox
     # instances can send prompts (codebox-send). The agent still only sees
     # this container's mounts.
@@ -732,7 +788,8 @@ main() {
             --build-arg ENABLE_AGY="$ENABLE_AGY" \
             --build-arg ENABLE_CLAUDE_CLI="$ENABLE_CLAUDE_CLI" \
             --build-arg CLAUDE_CODE_VERSION="$CLAUDE_CODE_VERSION" \
-            -t opencode-dev:latest \
+            --build-arg ENABLE_DOCKER="$ENABLE_DOCKER" \
+            -t "$IMAGE_NAME" \
             "$OPENCODE_DOCKER_DIR" || exit_error "🛑 Error: Docker build failed during update"
         echo ""
         echo "✅ Update complete!"
@@ -746,7 +803,7 @@ main() {
     PRUNE_MAX_AGE="${PRUNE_MAX_AGE:-168h}"
 
     # Check if image exists or if it was built with different UID/GID/CODEBOX_NAME
-    IMAGE_ENV=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' opencode-dev:latest 2>/dev/null || true)
+    IMAGE_ENV=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE_NAME" 2>/dev/null || true)
     IMAGE_UID=$(printf '%s\n' "$IMAGE_ENV" | awk -F= '$1=="UID"{print $2; exit}')
     IMAGE_GID=$(printf '%s\n' "$IMAGE_ENV" | awk -F= '$1=="GID"{print $2; exit}')
     IMAGE_CODEBOX=$(printf '%s\n' "$IMAGE_ENV" | awk -F= '$1=="CODEBOX_NAME"{print $2; exit}')
@@ -757,6 +814,7 @@ main() {
     IMAGE_ENABLE_CLAUDE_CLI=$(printf '%s\n' "$IMAGE_ENV" | awk -F= '$1=="ENABLE_CLAUDE_CLI"{print $2; exit}')
     IMAGE_CLAUDE_CODE_VERSION=$(printf '%s\n' "$IMAGE_ENV" | awk -F= '$1=="CLAUDE_CODE_VERSION"{print $2; exit}')
     IMAGE_REV=$(printf '%s\n' "$IMAGE_ENV" | awk -F= '$1=="CODEBOX_IMAGE_REV"{print $2; exit}')
+    IMAGE_ENABLE_DOCKER=$(printf '%s\n' "$IMAGE_ENV" | awk -F= '$1=="ENABLE_DOCKER"{print $2; exit}')
 
     ENV_ENABLE_SNAKEMAKE_STACK=$(read_env_value ENABLE_SNAKEMAKE_STACK)
     ENV_SNAKEMAKE_VERSION=$(read_env_value SNAKEMAKE_VERSION)
@@ -840,6 +898,15 @@ main() {
         fi
     fi
 
+    if [ -n "$IMAGE_UID" ] && [ "${IMAGE_ENABLE_DOCKER:-false}" != "$ENABLE_DOCKER" ]; then
+        NEEDS_REBUILD=true
+        if [ -n "$REBUILD_REASON" ]; then
+            REBUILD_REASON="$REBUILD_REASON; ENABLE_DOCKER changed (image: ${IMAGE_ENABLE_DOCKER:-false}, current: $ENABLE_DOCKER)"
+        else
+            REBUILD_REASON="ENABLE_DOCKER changed (image: ${IMAGE_ENABLE_DOCKER:-false}, current: $ENABLE_DOCKER)"
+        fi
+    fi
+
     if [ -n "$IMAGE_UID" ] && [ "$IMAGE_REV" != "$CODEBOX_IMAGE_REV" ]; then
         NEEDS_REBUILD=true
         if [ -n "$REBUILD_REASON" ]; then
@@ -878,7 +945,8 @@ main() {
             --build-arg ENABLE_AGY="$ENABLE_AGY" \
             --build-arg ENABLE_CLAUDE_CLI="$ENABLE_CLAUDE_CLI" \
             --build-arg CLAUDE_CODE_VERSION="$CLAUDE_CODE_VERSION" \
-            -t opencode-dev:latest \
+            --build-arg ENABLE_DOCKER="$ENABLE_DOCKER" \
+            -t "$IMAGE_NAME" \
             "$OPENCODE_DOCKER_DIR"
         IMAGE_REBUILT=true
     fi
@@ -937,6 +1005,7 @@ main() {
     fi
     echo "   Container path: $CONTAINER_WORKDIR"
     echo "   (UID=$USER_UID, GID=$USER_GID, CODEBOX_NAME=$CODEBOX_NAME, TZ=$TZ_VALUE)"
+    echo "   Image: $IMAGE_NAME"
     echo "   Environment: $OPENCODE_DOCKER_DIR/.env"
 
     # Read SHOW_MOUNTS setting (default to true if not set)
@@ -967,11 +1036,20 @@ main() {
             echo "   - [ClaudeCfg]  ${HOME}/.claude → /home/${USERNAME}/.claude"
             echo "   - [ClaudeJSON] ${HOME}/.claude.json → /home/${USERNAME}/.claude.json"
         fi
+        if [ "$ENABLE_DOCKER" = "true" ] && [ -n "$DOCKER_DATA_VOLUME" ]; then
+            echo "   - [DockerData] volume ${DOCKER_DATA_VOLUME} → /var/lib/docker"
+        fi
         if [ "$OAUTH_ENABLED" = true ]; then
             echo "   OAuth callback: http://127.0.0.1:1455"
         fi
     fi
-
+    if [ -n "$CODEBOX_RUNTIME_VALUE" ]; then
+        echo "   Runtime: $CODEBOX_RUNTIME_VALUE"
+    fi
+    if [ "$ENABLE_DOCKER" = "true" ]; then
+        echo "   Docker: private daemon inside the container (isolated from the host)"
+    fi
+    
     local NETWORK_ARGS=()
     if [ -n "$PROJECT_NETWORK_VALUE" ]; then
         NETWORK_ARGS=(--network "$PROJECT_NETWORK_VALUE")
@@ -1028,11 +1106,34 @@ main() {
     local DISPLAY_ARGS=()
     build_display_args "$(read_env_value DISPLAY_FORWARDING)"
 
+    # Runtime and privilege settings. With Docker-in-Docker the container starts
+    # as root so entrypoint.sh can run dockerd before dropping to the user;
+    # Sysbox maps that root to an unprivileged host user, and dockerd needs the
+    # capabilities that --cap-drop ALL / no-new-privileges would remove.
+    local RUNTIME_ARGS=()
+    if [ -n "$CODEBOX_RUNTIME_VALUE" ]; then
+        RUNTIME_ARGS+=(--runtime "$CODEBOX_RUNTIME_VALUE")
+    fi
+    if [ "$ENABLE_DOCKER" = "true" ]; then
+        RUNTIME_ARGS+=(
+            --init
+            --user 0:0
+            -e CODEBOX_DOCKERD=1
+        )
+        if [ -n "$DOCKER_DATA_VOLUME" ]; then
+            RUNTIME_ARGS+=(-v "${DOCKER_DATA_VOLUME}:/var/lib/docker")
+        fi
+    else
+        RUNTIME_ARGS+=(
+            --cap-drop ALL
+            --security-opt no-new-privileges
+        )
+    fi
+
     # Build docker run command with common arguments
     local DOCKER_ARGS=(
         --rm -it
-        --cap-drop ALL
-        --security-opt no-new-privileges
+        "${RUNTIME_ARGS[@]}"
         "${NETWORK_ARGS[@]}"
         --env-file "$OPENCODE_DOCKER_DIR/.env"
         "${EXPOSE_ARGS[@]}"
@@ -1080,7 +1181,15 @@ main() {
 
     # Select the container entrypoint
     # Priority: bash mode > Claude Code > default entrypoint (OpenCode/agy)
-    if [ "$BASH_MODE" = true ]; then
+    # With Docker-in-Docker everything goes through entrypoint.sh, which starts
+    # the daemon first.
+    if [ "$ENABLE_DOCKER" = "true" ]; then
+        if [ "$BASH_MODE" = true ]; then
+            OPENCODE_ARGS=(/bin/bash "${OPENCODE_ARGS[@]}")
+        elif [ "$LAUNCHER" = "claude" ]; then
+            DOCKER_ARGS+=(-e CODEBOX_MODE=claude)
+        fi
+    elif [ "$BASH_MODE" = true ]; then
         DOCKER_ARGS+=(--entrypoint /bin/bash)
     elif [ "$LAUNCHER" = "claude" ]; then
         DOCKER_ARGS+=(--entrypoint "/home/${USERNAME}/.local/bin/claude")
@@ -1091,7 +1200,7 @@ main() {
     fi
 
     # Run the container
-    docker run "${DOCKER_ARGS[@]}" opencode-dev:latest "${OPENCODE_ARGS[@]}"
+    docker run "${DOCKER_ARGS[@]}" "$IMAGE_NAME" "${OPENCODE_ARGS[@]}"
 
 }
 
