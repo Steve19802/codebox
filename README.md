@@ -142,6 +142,9 @@ codebox --no-standalone
 # OpenCode v2 only: let other codebox instances on PROJECT_NETWORK prompt this one
 PROJECT_NETWORK=agents codebox --expose [--alias NAME]
 
+# Hide workspace files or folders from the container (see Hiding Workspace Paths)
+codebox --exclude secrets --exclude .env
+
 # Show help
 codebox -h
 
@@ -171,6 +174,8 @@ Options:
       --no-standalone  Start OpenCode v2 without --standalone (overrides OPENCODE_V2_STANDALONE)
   -e, --expose       Let other codebox instances on PROJECT_NETWORK send prompts to this one (v2)
       --alias NAME   Network name of an exposed instance (default: workspace folder name)
+      --exclude PATH Hide a workspace file or folder from the container (repeatable;
+                     also read from <workspace>/.codeboxignore)
   -f, --force        Continue even in protected directories
   -h, --help         Show this help and tool help
 ---------------------------------------------------------------
@@ -219,6 +224,39 @@ To make it persistent, set `CODEBOX_NAME` in your `.env` file:
 CODEBOX_NAME=WORKSPACE
 ```
 
+### Hiding Workspace Paths
+
+The whole current directory is mounted into the container. To keep specific files or folders out of
+reach (secrets, credentials, private data), list them with `--exclude` (repeatable) or in a
+`.codeboxignore` file at the workspace root. Both sources are combined.
+
+```bash
+codebox --exclude secrets --exclude config/prod.env
+```
+
+```gitignore
+# .codeboxignore: one path or glob per line, relative to the workspace root
+secrets
+.env
+*.pem
+certs/**/*.key
+```
+
+- Each path is covered by an empty, read-only mount: hidden folders appear empty, hidden files appear
+  empty. Nothing on the host is moved, copied, or changed.
+- Globs are expanded when codebox starts; files created later that match are **not** hidden. `**`
+  requires bash 4 or later on the host.
+- Paths that do not exist are skipped with a warning. Paths that resolve outside the workspace
+  (for example through a symlink) and the workspace root itself are rejected.
+- `.codeboxignore` is mounted read-only, so the container cannot change what the next launch hides.
+- Hidden paths are listed as `[Hidden]` under the volume mounts shown at startup.
+- **Git-tracked paths:** inside the container, git reports hidden tracked files as deleted. codebox
+  warns at startup; do not commit those deletions from inside the container. Hiding untracked or
+  git-ignored paths avoids this entirely.
+- The protection relies on the container lacking the privileges to unmount (the default
+  `--cap-drop ALL` setup). With `ENABLE_DOCKER=true`, the inner Docker daemon still sees the hidden
+  view, but this has not been audited as a hard boundary under Sysbox.
+
 ## How It Works
 
 The `codebox` function:
@@ -259,6 +297,7 @@ When you run `codebox`, these directories are mounted into the container:
 | Host | Container | Purpose |
 |------|-----------|---------|
 | Current directory | `/${CODEBOX_NAME}/hostname/dirname` | Your project files (dynamic) |
+| Empty read-only mounts | Paths from `--exclude` / `.codeboxignore` | [Hidden workspace paths](#hiding-workspace-paths) |
 | [`HOST_OPENCODE_CONFIG_DIR`](#opencode-config-directory) | `/home/dev/.config/opencode` | Settings, preferences |
 | `~/.local/share/opencode` | `/home/dev/.local/share/opencode` | Auth tokens, logs |
 | `~/.local/state/opencode` | `/home/dev/.local/state/opencode` | History, state |
@@ -678,6 +717,7 @@ The setup automatically adapts to each system's UID/GID:
 - Runs as non-root user (UID/GID matches your host user)
 - Optional [Sysbox runtime](#sysbox-runtime-and-docker-inside-codebox) for a private Docker daemon isolated from the host
 - `.env` file excluded from git
+- Workspace files and folders can be [hidden from the container](#hiding-workspace-paths)
 - No sensitive data in container
 
 ## Resources

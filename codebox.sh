@@ -158,6 +158,116 @@ _add_x11_display_args() {
     fi
 }
 
+# Fill the caller's EXCLUDE_ARGS array with docker run arguments that hide
+# workspace paths from the container, and EXCLUDED_PATHS with the hidden
+# workspace-relative paths. Paths come from the arguments (--exclude) and from
+# <workspace>/.codeboxignore (one path or glob per line, # comments). Each
+# path is covered by an empty read-only mount: a tmpfs for directories,
+# /dev/null for files. .codeboxignore itself is mounted read-only so the
+# container cannot change what the next launch hides.
+build_exclude_args() {
+    local workspace_dir="$1" container_workdir="$2"
+    shift 2
+    local ignore_file="$workspace_dir/.codeboxignore"
+    local entries=("$@") line entry match real_ws resolved rel kind
+    local candidates=() kinds=() i j skip
+    EXCLUDE_ARGS=()
+    EXCLUDED_PATHS=()
+
+    if [ -f "$ignore_file" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            [ -z "$line" ] && continue
+            [[ "$line" == \#* ]] && continue
+            entries+=("$line")
+        done < "$ignore_file"
+    fi
+    [ ${#entries[@]} -eq 0 ] && [ ! -f "$ignore_file" ] && return 0
+
+    real_ws=$(realpath "$workspace_dir" 2>/dev/null || readlink -f "$workspace_dir")
+
+    for entry in "${entries[@]}"; do
+        local matches=()
+        if [[ "$entry" == *[\*\?\[]* ]]; then
+            while IFS= read -r -d '' match; do
+                matches+=("$match")
+            done < <(cd "$workspace_dir" && shopt -s nullglob && { shopt -s globstar 2>/dev/null || true; } && IFS= && for match in $entry; do printf '%s\0' "$match"; done)
+            if [ ${#matches[@]} -eq 0 ]; then
+                echo "⚠️  Warning: exclude pattern '$entry' matches nothing; skipping"
+                continue
+            fi
+        else
+            matches=("$entry")
+        fi
+
+        for match in "${matches[@]}"; do
+            case "$match" in
+                /*) ;;
+                *) match="$workspace_dir/$match" ;;
+            esac
+            if [ ! -e "$match" ]; then
+                echo "⚠️  Warning: excluded path '$entry' does not exist; skipping"
+                continue
+            fi
+            resolved=$(realpath "$match" 2>/dev/null || readlink -f "$match")
+            if [ "$resolved" = "$real_ws" ]; then
+                exit_error "🛑 Error: cannot exclude the workspace root ('$entry')"
+            fi
+            case "$resolved" in
+                "$real_ws"/*) rel="${resolved#"$real_ws"/}" ;;
+                *) exit_error "🛑 Error: excluded path '$entry' resolves outside the workspace ($resolved)" ;;
+            esac
+            if [[ "$rel" == *:* ]]; then
+                exit_error "🛑 Error: excluded path '$rel' contains ':', which Docker mounts do not support"
+            fi
+            kind=file
+            [ -d "$resolved" ] && kind=dir
+            candidates+=("$rel")
+            kinds+=("$kind")
+        done
+    done
+
+    for i in "${!candidates[@]}"; do
+        rel="${candidates[$i]}"
+        skip=false
+        for j in "${!candidates[@]}"; do
+            [ "$i" = "$j" ] && continue
+            # Drop duplicates (keep the first) and paths inside an excluded directory
+            if [ "${candidates[$j]}" = "$rel" ] && [ "$j" -lt "$i" ]; then
+                skip=true
+            elif [ "${kinds[$j]}" = dir ] && [[ "$rel" == "${candidates[$j]}"/* ]]; then
+                skip=true
+            fi
+        done
+        [ "$skip" = true ] && continue
+
+        if [ "${kinds[$i]}" = dir ]; then
+            EXCLUDE_ARGS+=(--tmpfs "$container_workdir/$rel:ro,size=4k,mode=0555")
+        else
+            EXCLUDE_ARGS+=(-v "/dev/null:$container_workdir/$rel:ro")
+        fi
+        EXCLUDED_PATHS+=("$rel")
+
+        if command -v git >/dev/null 2>&1 \
+            && [ -n "$(git --literal-pathspecs -C "$real_ws" ls-files -- "$rel" 2>/dev/null || true)" ]; then
+            echo "⚠️  Warning: excluded path '$rel' is tracked by git; inside the container git"
+            echo "    reports its files as deleted. Do not commit those deletions from codebox."
+        fi
+    done
+
+    if [ -f "$ignore_file" ]; then
+        local ignore_hidden=false
+        for rel in "${EXCLUDED_PATHS[@]}"; do
+            [ "$rel" = ".codeboxignore" ] && ignore_hidden=true
+        done
+        if [ "$ignore_hidden" = false ]; then
+            EXCLUDE_ARGS+=(-v "$ignore_file:$container_workdir/.codeboxignore:ro")
+        fi
+    fi
+}
+
 # Set OC_STATE_INSTANCE_DIR (caller's local) to a host state directory private
 # to this launch. OpenCode v2 registers its background service in
 # <state>/service.json with a container-local URL and PID; sharing that file
@@ -214,6 +324,8 @@ resolve_oc_state_instance_dir() {
 #       --no-standalone  Start OpenCode v2 without --standalone (overrides OPENCODE_V2_STANDALONE)
 #   -e, --expose       Let other codebox instances on PROJECT_NETWORK send prompts to this one (v2)
 #       --alias NAME   Network name of an exposed instance (default: workspace folder name)
+#       --exclude PATH Hide a workspace file or folder from the container (repeatable;
+#                      also read from <workspace>/.codeboxignore)
 #   -f, --force        Continue even in protected directories
 #   -h, --help         Show this help and tool help
 #
@@ -242,6 +354,7 @@ main() {
     local STANDALONE_OVERRIDE=""
     local EXPOSE_MODE=false
     local CLI_ALIAS=""
+    local CLI_EXCLUDES=()
 
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -299,6 +412,11 @@ main() {
                 CLI_ALIAS="$2"
                 shift 2
                 ;;
+            --exclude)
+                [ $# -ge 2 ] || exit_error "🛑 Error: --exclude requires a path argument"
+                CLI_EXCLUDES+=("$2")
+                shift 2
+                ;;
             -f|--force)
                 FORCE_MODE=true
                 shift
@@ -348,6 +466,8 @@ main() {
         echo "      --no-standalone  Start OpenCode v2 without --standalone (overrides OPENCODE_V2_STANDALONE)"
         echo "  -e, --expose       Let other codebox instances on PROJECT_NETWORK send prompts to this one (v2)"
         echo "      --alias NAME   Network name of an exposed instance (default: workspace folder name)"
+        echo "      --exclude PATH Hide a workspace file or folder from the container (repeatable;"
+        echo "                     also read from <workspace>/.codeboxignore)"
         echo "  -f, --force        Continue even in protected directories"
         echo "  -h, --help         Show this help and tool help"
         echo "---------------------------------------------------------------"
@@ -553,6 +673,10 @@ main() {
     fi
     CODEBOX_NAME="${CODEBOX_NAME:-BOX}"
     local CONTAINER_WORKDIR="/${CODEBOX_NAME}/${CONTAINER_HOSTNAME}/${WORKSPACE_NAME}"
+
+    # Workspace paths hidden from the container (--exclude and .codeboxignore)
+    local EXCLUDE_ARGS=() EXCLUDED_PATHS=()
+    build_exclude_args "$WORKSPACE_DIR" "$CONTAINER_WORKDIR" "${CLI_EXCLUDES[@]}"
 
     # Claude Code CLI build settings (from .env)
     local ENABLE_CLAUDE_CLI=$(read_env_value ENABLE_CLAUDE_CLI)
@@ -1016,6 +1140,9 @@ main() {
     if [ "$SHOW_MOUNTS" = "true" ]; then
         echo "   Volume mounts:"
         echo "   - [Working]  $WORKSPACE_DIR → $CONTAINER_WORKDIR"
+        for rel in "${EXCLUDED_PATHS[@]}"; do
+            echo "   - [Hidden]   $CONTAINER_WORKDIR/$rel (empty, read-only)"
+        done
         if [ -n "$HOST_OPENCODE_CONFIG_DIR" ]; then
             echo "   - [OCConfig] ${HOST_OPENCODE_CONFIG_DIR} → /home/${USERNAME}/.config/opencode"
         fi
@@ -1142,6 +1269,7 @@ main() {
         -e BASH_ENV="/home/${USERNAME}/.bashrc"
         -w "$CONTAINER_WORKDIR"
         -v "$WORKSPACE_DIR:$CONTAINER_WORKDIR"
+        "${EXCLUDE_ARGS[@]}"
         "${CONFIG_MOUNT_ARGS[@]}"
         -v "${HOST_OC_DATA}:/home/${USERNAME}/.local/share/opencode"
         "${STATE_MOUNT_ARGS[@]}"
