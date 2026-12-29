@@ -1,0 +1,15 @@
+description = "Blender 3D creation suite (portable Linux build)"
+notes = "Headless only: `blender -b -P script.py` (add --factory-startup for a clean state). Cycles renders on the CPU; EEVEE and other OpenGL features are not supported in codebox."
+default_version = "5.3.1"
+arch = ["x86_64"]
+url = "https://download.blender.org/release/Blender{major_minor}/blender-{version}-linux-x64.tar.xz"
+format = "tar"
+strip_components = 1
+checksum_url = "https://download.blender.org/release/Blender{major_minor}/blender-{version}.sha256"
+debs = ["libx11-6", "libxext6", "libxrender1", "libxfixes3", "libxi6", "libxkbcommon0", "libsm6", "libgl1"]
+
+[commands]
+blender = "blender"
+
+[checksums]
+"5.3.1" = "32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe"

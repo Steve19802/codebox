@@ -300,6 +300,21 @@ COPY --chown=root:root exchange.py /usr/local/lib/codebox/exchange.py
 RUN chmod 0755 /usr/local/lib/codebox && chmod 0644 /usr/local/lib/codebox/exchange.py
 
 # ========================================
+# Copy the shared tools installer and its built-in recipes. The store itself
+# lives on the host and is mounted at /opt/codebox/tools (read-only for agents,
+# read-write only for `codebox tools install`). Root-owned and read-only.
+# ========================================
+COPY --chown=root:root tools-installer.py /usr/local/lib/codebox/tools-installer.py
+COPY --chown=root:root tools/recipes/ /opt/codebox/recipes/builtin/
+RUN chmod 0644 /usr/local/lib/codebox/tools-installer.py \
+ && chmod 0755 /opt/codebox /opt/codebox/recipes /opt/codebox/recipes/builtin \
+ && chmod 0644 /opt/codebox/recipes/builtin/*.toml
+# Shared tools go last on PATH: they never shadow image binaries, and
+# ~/.local/bin (prepended below) still wins for a deliberate user-level
+# install. Harmless when the store is not mounted.
+ENV PATH="${PATH}:/opt/codebox/tools/bin"
+
+# ========================================
 # Switch to non-root user
 # ========================================
 USER ${USERNAME}
@@ -400,10 +415,11 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 
 # ========================================
 # Revision of the scripts baked into the image (entrypoint.sh, codebox-send,
-# codebox-context, exchange.py and its clients, docker.bashrc). codebox.sh
-# rebuilds the image when this differs from its CODEBOX_IMAGE_REV.
+# codebox-context, exchange.py and its clients, tools-installer.py and its
+# recipes, docker.bashrc). codebox.sh rebuilds the image when this differs from
+# its CODEBOX_IMAGE_REV.
 # ========================================
-ENV CODEBOX_IMAGE_REV=6
+ENV CODEBOX_IMAGE_REV=7
 
 # ========================================
 # Set OpenCode as the entrypoint

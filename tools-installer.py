@@ -1,0 +1,1020 @@
+#!/usr/bin/env python3
+"""codebox tools installer: manage the shared tools store.
+
+One copy of each heavy tool (Blender, FreeCAD, ...) is shared by every codebox
+instance. The store lives on the host and is mounted read-only into agent
+containers at /opt/codebox/tools; only this installer writes to it, from a
+short-lived container that mounts it read-write at the SAME path (some tools
+embed their install path). Python standard library only.
+
+Usage:
+  tools-installer.py [--store DIR] [--recipes DIR[:DIR...]] COMMAND
+    install NAME[@VERSION] [--sha256 HASH]
+    list [--json]            installed tools, versions, commands, default
+    recipes [--json]         available recipes
+    remove NAME@VERSION
+    default NAME@VERSION     point the unversioned wrappers at VERSION
+
+--recipes is a colon-separated list of directories of <name>.toml files; a
+later directory overrides an earlier one by name (user recipes override the
+built-in ones). Missing directories are ignored.
+
+Store layout:
+  pkgs/<name>/<version>/   tool payload, immutable once installed
+  debs/<pkg>/<version>/    Ubuntu packages unpacked with dpkg-deb -x, shared
+                           between tools (':' in versions is written as %3a)
+  bin/<cmd>                wrapper for the tool's default version
+  bin/<cmd>@<version>      wrapper for a specific version
+  index.json               installed tools (written atomically)
+  .lock                    flock held for the whole of any mutating command
+  .tmp-*                   work dirs; renamed into place on success
+
+Recipe format (TOML):
+  name = "blender"                 optional; must match the file name
+  description = "..."              one line, shown by `recipes`
+  notes = "..."                    one or two lines for the agent (how to run it)
+  default_version = "5.3.1"        used when no @VERSION is given
+  arch = ["x86_64"]                optional; refuse on other machines
+  url = "https://.../{version}/x.tar.xz"
+  format = "tar"                   tar (any compression) | zip | appimage | file
+  strip_components = 1             tar/zip: drop leading path components
+  file_name = "tool"               file: name of the executable in the payload
+                                   (default: the URL's base name)
+  debs = ["libxi6", ...]           Ubuntu packages needed from the archive;
+                                   only those the image lacks are fetched
+  [commands]                       command -> path inside the payload, or an
+  blender = "blender"              array: path followed by fixed leading args
+  freecadcmd = ["AppRun", "freecadcmd"]
+  [env]                            extra variables set by the wrappers
+  FOO = "{prefix}/share"
+  Checksum sources (one is mandatory), tried in this order:
+    --sha256 HASH on the command line
+    [checksums] table: "5.3.1" = "<sha256>"
+    checksum_url = "https://.../{version}.sha256"   sha256sum-style file; the
+                                   line for the downloaded file name is used
+    github_release = "owner/repo"  the release asset's API `digest` field;
+    github_tag = "{version}"       tag template (default "{version}")
+    asset = "Tool-{version}.AppImage"  asset name (default: the URL's base
+                                   name); with github_release, url is optional
+  Placeholders in url, checksum_url, github_tag, asset and file_name:
+    {version} {major} {minor} {patch} {major_minor} {arch} (uname -m)
+  Placeholders in [env] values: {prefix} (payload dir), {store},
+    {deb:PKG} (root of an unpacked package used by this tool).
+
+Wrappers set LD_LIBRARY_PATH to the tool's package library dirs (prepended),
+apply [env], and exec the command with its fixed args followed by "$@".
+"""
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import pwd
+import re
+import shlex
+import shutil
+import stat
+import string
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+
+DEFAULT_STORE = "/opt/codebox/tools"
+DEFAULT_RECIPES = "/opt/codebox/recipes/builtin:/opt/codebox/recipes/user"
+INDEX_VERSION = 1
+CHUNK = 1024 * 1024
+USER_AGENT = "codebox-tools-installer"
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~-]{0,63}")
+COMMAND_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
+ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+DEB_NAME_RE = re.compile(r"[a-z0-9][a-z0-9.+-]+")
+FORMATS = ("tar", "zip", "appimage", "file")
+ARCH_ALIASES = {"amd64": "x86_64", "arm64": "aarch64"}
+RECIPE_KEYS = {
+    "name", "description", "notes", "default_version", "arch", "url", "format",
+    "strip_components", "file_name", "debs", "commands", "env", "checksums",
+    "checksum_url", "github_release", "github_tag", "asset",
+}
+
+
+class Fail(Exception):
+    pass
+
+
+def info(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def utc_now():
+    return dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def machine():
+    m = platform.machine()
+    return ARCH_ALIASES.get(m, m)
+
+
+# ---------------------------------------------------------------- recipes
+
+
+def recipe_dirs(spec):
+    return [d for d in spec.split(":") if d]
+
+
+def find_recipes(spec):
+    found = {}
+    for d in recipe_dirs(spec):
+        try:
+            entries = sorted(os.listdir(d))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as e:
+            raise Fail(f"cannot read recipe directory {d}: {e.strerror}")
+        for entry in entries:
+            if entry.endswith(".toml") and NAME_RE.fullmatch(entry[:-5]):
+                found[entry[:-5]] = os.path.join(d, entry)
+    return found
+
+
+def load_recipe(path):
+    stem = os.path.basename(path)[:-5]
+    try:
+        with open(path, "rb") as f:
+            r = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise Fail(f"invalid recipe {path}: {e}")
+
+    def bad(msg):
+        raise Fail(f"invalid recipe {path}: {msg}")
+
+    unknown = set(r) - RECIPE_KEYS
+    if unknown:
+        bad(f"unknown key(s): {', '.join(sorted(unknown))}")
+    r.setdefault("name", stem)
+    if r["name"] != stem:
+        bad(f"name {r['name']!r} does not match the file name")
+    for key in ("description", "notes", "default_version", "url", "file_name",
+                "checksum_url", "github_release", "github_tag", "asset"):
+        if key in r and not isinstance(r[key], str):
+            bad(f"{key} must be a string")
+    r.setdefault("description", "")
+    r.setdefault("notes", "")
+    r.setdefault("format", "tar")
+    if r["format"] not in FORMATS:
+        bad(f"format must be one of {', '.join(FORMATS)}")
+    sc = r.setdefault("strip_components", 0)
+    if not isinstance(sc, int) or isinstance(sc, bool) or sc < 0:
+        bad("strip_components must be a non-negative integer")
+    if "url" not in r and "github_release" not in r:
+        bad("needs url or github_release")
+    if "github_release" in r and not re.fullmatch(r"[\w.-]+/[\w.-]+", r["github_release"]):
+        bad("github_release must be owner/repo")
+    if "github_release" in r and "url" not in r and "asset" not in r:
+        bad("github_release without url needs asset")
+    arch = r.get("arch", [])
+    if not isinstance(arch, list) or not all(isinstance(a, str) for a in arch):
+        bad("arch must be an array of strings")
+    r["arch"] = [ARCH_ALIASES.get(a, a) for a in arch]
+    debs = r.setdefault("debs", [])
+    if not isinstance(debs, list) or not all(isinstance(d, str) and DEB_NAME_RE.fullmatch(d) for d in debs):
+        bad("debs must be an array of package names")
+    cmds = r.get("commands")
+    if not isinstance(cmds, dict) or not cmds:
+        bad("needs a [commands] table")
+    norm = {}
+    for cmd, target in cmds.items():
+        if not COMMAND_RE.fullmatch(cmd):
+            bad(f"invalid command name {cmd!r}")
+        if isinstance(target, str):
+            target = [target]
+        if (not isinstance(target, list) or not target
+                or not all(isinstance(t, str) and t for t in target)):
+            bad(f"command {cmd} must be a path or a non-empty array of strings")
+        rel = os.path.normpath(target[0])
+        if rel.startswith(("/", "..")):
+            bad(f"command {cmd} must point inside the payload")
+        norm[cmd] = [rel] + target[1:]
+    r["commands"] = norm
+    env = r.setdefault("env", {})
+    if not isinstance(env, dict) or not all(
+            ENV_NAME_RE.fullmatch(k) and isinstance(v, str) for k, v in env.items()):
+        bad("[env] must map variable names to strings")
+    if "LD_LIBRARY_PATH" in env:
+        bad("[env] cannot set LD_LIBRARY_PATH (the wrapper manages it)")
+    sums = r.setdefault("checksums", {})
+    if not isinstance(sums, dict) or not all(
+            isinstance(v, str) and SHA256_RE.fullmatch(v.lower()) for v in sums.values()):
+        bad("[checksums] must map versions to sha256 hex digests")
+    return r
+
+
+def get_recipe(spec, name):
+    recipes = find_recipes(spec)
+    if name not in recipes:
+        raise Fail(f"no recipe named {name!r} (run `codebox tools recipes` to list them)")
+    return load_recipe(recipes[name])
+
+
+def placeholders(version):
+    parts = re.split(r"[.]", version)
+    major = parts[0]
+    minor = parts[1] if len(parts) > 1 else "0"
+    patch = parts[2] if len(parts) > 2 else "0"
+    return {"version": version, "major": major, "minor": minor, "patch": patch,
+            "major_minor": f"{major}.{minor}", "arch": machine()}
+
+
+def expand(template, values, what):
+    try:
+        return string.Formatter().vformat(template, (), values)
+    except (KeyError, IndexError, ValueError) as e:
+        raise Fail(f"bad placeholder in {what} {template!r}: {e}")
+
+
+# ---------------------------------------------------------------- network
+
+
+def http_open(url, headers=None):
+    h = {"User-Agent": USER_AGENT}
+    h.update(headers or {})
+    req = urllib.request.Request(url, headers=h)
+    try:
+        return urllib.request.urlopen(req, timeout=60)
+    except urllib.error.HTTPError as e:
+        raise Fail(f"download failed: {url}: HTTP {e.code}")
+    except (urllib.error.URLError, OSError) as e:
+        raise Fail(f"download failed: {url}: {getattr(e, 'reason', e)}")
+
+
+def http_text(url, headers=None, limit=4 << 20):
+    with http_open(url, headers) as resp:
+        data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise Fail(f"unexpectedly large response from {url}")
+    return data.decode("utf-8", "replace")
+
+
+def github_release(repo, tag):
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}"
+    try:
+        return json.loads(http_text(url, headers))
+    except json.JSONDecodeError:
+        raise Fail(f"invalid response from {url}")
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def download(url, dest, expected):
+    """Stream url to dest, hashing as it goes; fail unless sha256 == expected."""
+    info(f"Downloading {url}")
+    sha = hashlib.sha256()
+    done = 0
+    tty = sys.stderr.isatty()
+    last = 0.0
+    last_pct = -10
+    with http_open(url) as resp, open(dest, "wb") as out:
+        total = int(resp.headers.get("Content-Length") or 0)
+        while True:
+            chunk = resp.read(CHUNK)
+            if not chunk:
+                break
+            out.write(chunk)
+            sha.update(chunk)
+            done += len(chunk)
+            now = time.monotonic()
+            pct = done * 100 // total if total else -1
+            if tty and now - last >= 0.2:
+                shown = f"{pct:3d}% " if total else ""
+                sys.stderr.write(f"\r  {shown}{human(done)}" + (f" / {human(total)}" if total else "") + "   ")
+                sys.stderr.flush()
+                last = now
+            elif not tty and ((total and pct >= last_pct + 10) or (not total and now - last >= 10)):
+                info(f"  {pct}% of {human(total)}" if total else f"  {human(done)}")
+                last_pct, last = pct, now
+    if tty:
+        sys.stderr.write(f"\r  {human(done)} downloaded" + " " * 20 + "\n")
+    if total and done != total:
+        raise Fail(f"download truncated: got {done} of {total} bytes from {url}")
+    got = sha.hexdigest()
+    if got != expected:
+        raise Fail(f"checksum mismatch for {os.path.basename(dest)}: expected {expected}, got {got}")
+    info(f"  sha256 OK ({got})")
+    return got
+
+
+def parse_checksum_file(text, filename):
+    single = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.fullmatch(r"SHA256 \((.+)\) = ([0-9a-fA-F]{64})", line)
+        if m:
+            if os.path.basename(m.group(1)) == filename:
+                return m.group(2).lower()
+            continue
+        fields = line.split(None, 1)
+        if not SHA256_RE.fullmatch(fields[0].lower()):
+            continue
+        if len(fields) == 1:
+            single.append(fields[0].lower())
+            continue
+        name = fields[1].strip().lstrip("*")
+        if os.path.basename(name) == filename:
+            return fields[0].lower()
+    if len(single) == 1:
+        return single[0]
+    return None
+
+
+def resolve_source(recipe, version, cli_sha):
+    """Return (url, file name, sha256, checksum source)."""
+    values = placeholders(version)
+    url = expand(recipe["url"], values, "url") if "url" in recipe else None
+    rel = None
+    if "github_release" in recipe:
+        tag = expand(recipe.get("github_tag", "{version}"), values, "github_tag")
+        asset_name = (expand(recipe["asset"], values, "asset") if "asset" in recipe
+                      else os.path.basename(urllib.parse.urlparse(url).path))
+        need_api = url is None or not (cli_sha or version in recipe["checksums"] or "checksum_url" in recipe)
+        if need_api:
+            rel = github_release(recipe["github_release"], tag)
+            asset = next((a for a in rel.get("assets", []) if a.get("name") == asset_name), None)
+            if asset is None:
+                raise Fail(f"release {tag} of {recipe['github_release']} has no asset {asset_name}")
+            url = url or asset.get("browser_download_url")
+    filename = os.path.basename(urllib.parse.urlparse(url).path)
+    if not filename:
+        raise Fail(f"cannot tell the file name from {url}")
+
+    if cli_sha:
+        return url, filename, cli_sha, "--sha256"
+    if version in recipe["checksums"]:
+        return url, filename, recipe["checksums"][version].lower(), "recipe [checksums]"
+    if "checksum_url" in recipe:
+        curl = expand(recipe["checksum_url"], values, "checksum_url")
+        digest = parse_checksum_file(http_text(curl), filename)
+        if digest:
+            return url, filename, digest, curl
+        raise Fail(f"no checksum for {filename} in {curl}")
+    if rel is not None:
+        digest = asset.get("digest") or ""
+        if digest.startswith("sha256:") and SHA256_RE.fullmatch(digest[7:].lower()):
+            return url, filename, digest[7:].lower(), f"GitHub release asset digest ({recipe['github_release']})"
+        raise Fail(f"GitHub asset {asset_name} has no sha256 digest; pass --sha256 HASH")
+    raise Fail(f"no checksum available for {recipe['name']} {version}; pass --sha256 HASH "
+               "or add it to the recipe's [checksums] table")
+
+
+# ---------------------------------------------------------------- unpacking
+
+
+def strip_path(path, n):
+    parts = [p for p in path.split("/") if p not in ("", ".")]
+    return "/".join(parts[n:])
+
+
+def extract_tar(archive, dest, strip):
+    def filt(member, path):
+        name = strip_path(member.name, strip)
+        if not name:
+            return None
+        changes = {"name": name}
+        if member.islnk():
+            target = strip_path(member.linkname, strip)
+            if not target:
+                return None
+            changes["linkname"] = target
+        return tarfile.data_filter(member.replace(**changes, deep=False), path)
+
+    try:
+        with tarfile.open(archive, "r:*") as tar:
+            tar.extractall(dest, filter=filt)
+    except (tarfile.TarError, OSError, EOFError) as e:
+        raise Fail(f"cannot unpack {os.path.basename(archive)}: {e}")
+
+
+def extract_zip(archive, dest, strip):
+    root = os.path.realpath(dest)
+    try:
+        with zipfile.ZipFile(archive) as z:
+            for zi in z.infolist():
+                name = strip_path(zi.filename, strip)
+                if not name:
+                    continue
+                target = os.path.realpath(os.path.join(root, name))
+                if not target.startswith(root + os.sep):
+                    raise Fail(f"unsafe path in {os.path.basename(archive)}: {zi.filename}")
+                mode = (zi.external_attr >> 16) & 0o777
+                if zi.is_dir():
+                    os.makedirs(target, exist_ok=True)
+                    continue
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with z.open(zi) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out, CHUNK)
+                if mode:
+                    os.chmod(target, mode & 0o755 | 0o644)
+    except (zipfile.BadZipFile, OSError) as e:
+        raise Fail(f"cannot unpack {os.path.basename(archive)}: {e}")
+
+
+def extract_appimage(path, work, dest):
+    os.chmod(path, 0o755)
+    run = os.path.join(work, "appimage-extract")
+    os.mkdir(run)
+    info("Extracting AppImage (--appimage-extract)")
+    p = subprocess.run([path, "--appimage-extract"], cwd=run, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    root = os.path.join(run, "squashfs-root")
+    if p.returncode != 0 or not os.path.isdir(root):
+        raise Fail(f"--appimage-extract failed ({p.returncode}): {p.stderr.strip()[-300:]}")
+    os.unlink(path)
+    os.rename(root, dest)
+
+
+def unpack(recipe, version, archive, work, dest):
+    fmt = recipe["format"]
+    info(f"Unpacking ({fmt})")
+    if fmt == "appimage":
+        extract_appimage(archive, work, dest)
+        return
+    os.mkdir(dest)
+    if fmt == "tar":
+        extract_tar(archive, dest, recipe["strip_components"])
+    elif fmt == "zip":
+        extract_zip(archive, dest, recipe["strip_components"])
+    else:
+        name = expand(recipe["file_name"], placeholders(version), "file_name") \
+            if "file_name" in recipe else os.path.basename(archive)
+        if "/" in name or name in ("", ".", ".."):
+            raise Fail(f"invalid file_name {name!r}")
+        target = os.path.join(dest, name)
+        os.rename(archive, target)
+        os.chmod(target, 0o755)
+    if os.path.exists(archive):
+        os.unlink(archive)
+
+
+# ---------------------------------------------------------------- Ubuntu packages
+
+
+def deb_dirname(version):
+    return version.replace(":", "%3a")
+
+
+def dpkg_installed(pkg):
+    p = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Status}", pkg],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    return p.returncode == 0 and p.stdout.strip() == "installed"
+
+
+def apt_opts(work):
+    lists = os.path.join(work, "apt", "lists")
+    cache = os.path.join(work, "apt", "cache")
+    os.makedirs(os.path.join(lists, "partial"))
+    os.makedirs(os.path.join(cache, "archives", "partial"))
+    user = pwd.getpwuid(os.getuid()).pw_name
+    opts = []
+    for kv in (f"Dir::State::Lists={lists}", f"Dir::Cache={cache}", "Debug::NoLocking=1",
+               f"APT::Sandbox::User={user}", "APT::Install-Recommends=false",
+               "APT::Get::List-Cleanup=false"):
+        opts += ["-o", kv]
+    return opts
+
+
+def apt(opts, args, cwd=None, what="apt-get"):
+    p = subprocess.run(["apt-get", "-q"] + opts + args, cwd=cwd, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if p.returncode != 0:
+        tail = " | ".join(l for l in p.stdout.strip().splitlines()[-4:])
+        raise Fail(f"{what} failed: {tail}")
+    return p.stdout
+
+
+def resolve_debs(store, debs, work):
+    """Fetch the packages the image lacks; return ({pkg: version}, {(pkg, ver): staged dir})."""
+    if not debs:
+        return {}, {}
+    if all(dpkg_installed(d) for d in debs):
+        info(f"Ubuntu packages already in the image: {' '.join(debs)}")
+        return {}, {}
+    info("Resolving Ubuntu packages (apt-get update into a private directory)")
+    opts = apt_opts(work)
+    apt(opts, ["update"], what="apt-get update")
+    out = apt(opts, ["-s", "install"] + debs, what="apt-get install simulation")
+    wanted = {}
+    for line in out.splitlines():
+        m = re.match(r"Inst (\S+) (?:\[(\S+)\] )?\((\S+) ", line)
+        if not m:
+            continue
+        pkg, old, ver = m.group(1).split(":")[0], m.group(2), m.group(3)
+        if old:
+            info(f"  warning: skipping upgrade of {pkg} (image has {old}, archive {ver}); "
+                 "rebuild the codebox image if the tool fails")
+            continue
+        wanted[pkg] = ver
+    if not wanted:
+        return {}, {}
+    staged = {}
+    need = {p: v for p, v in wanted.items()
+            if not os.path.isdir(os.path.join(store, "debs", p, deb_dirname(v)))}
+    info(f"  {len(wanted)} package(s) needed, {len(need)} not yet in the store")
+    if need:
+        dl = os.path.join(work, "debs-download")
+        os.mkdir(dl)
+        apt(opts, ["download"] + [f"{p}={v}" for p, v in sorted(need.items())], cwd=dl,
+            what="apt-get download")
+        files = os.listdir(dl)
+        for pkg, ver in sorted(need.items()):
+            prefix = f"{pkg}_{deb_dirname(ver)}_"
+            match = [f for f in files if f.startswith(prefix) and f.endswith(".deb")]
+            if len(match) != 1:
+                raise Fail(f"apt-get download did not produce {pkg} {ver}")
+            target = os.path.join(work, "debs", pkg, deb_dirname(ver))
+            os.makedirs(target)
+            p = subprocess.run(["dpkg-deb", "-x", os.path.join(dl, match[0]), target],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if p.returncode != 0:
+                raise Fail(f"dpkg-deb -x {match[0]} failed: {p.stderr.strip()}")
+            staged[(pkg, ver)] = target
+        shutil.rmtree(dl)
+    shutil.rmtree(os.path.join(work, "apt"), ignore_errors=True)
+    return wanted, staged
+
+
+def deb_lib_dirs(root):
+    dirs = []
+    for base in ("usr/lib", "lib"):
+        top = os.path.join(root, base)
+        if not os.path.isdir(top) or os.path.islink(top):
+            continue
+        for entry in sorted(os.listdir(top)):
+            full = os.path.join(top, entry)
+            if "-linux-" in entry and os.path.isdir(full) and not os.path.islink(full):
+                dirs.append(os.path.join(base, entry))
+        if any(".so" in e for e in os.listdir(top)):
+            dirs.append(base)
+    return dirs
+
+
+# ---------------------------------------------------------------- store
+
+
+class Store:
+    def __init__(self, path):
+        self.path = os.path.abspath(path)
+        self.index_path = os.path.join(self.path, "index.json")
+        self.lock_fd = None
+
+    def p(self, *parts):
+        return os.path.join(self.path, *parts)
+
+    def lock(self):
+        try:
+            os.makedirs(self.path, exist_ok=True)
+            fd = os.open(self.p(".lock"), os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError as e:
+            raise Fail(f"the store {self.path} is not writable ({e.strerror})")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            info("Waiting for another tools command to finish...")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        self.lock_fd = fd
+        for entry in os.listdir(self.path):
+            if entry.startswith(".tmp-"):
+                rmtree(self.p(entry))
+
+    def load(self):
+        try:
+            with open(self.index_path, encoding="utf-8") as f:
+                index = json.load(f)
+        except FileNotFoundError:
+            return {"version": INDEX_VERSION, "tools": {}}
+        except (OSError, json.JSONDecodeError) as e:
+            raise Fail(f"cannot read {self.index_path}: {e}")
+        if not isinstance(index, dict) or not isinstance(index.get("tools"), dict):
+            raise Fail(f"{self.index_path} is not a codebox tools index")
+        return index
+
+    def save(self, index):
+        index["version"] = INDEX_VERSION
+        index["updated_at"] = utc_now()
+        fd, tmp = tempfile.mkstemp(dir=self.path, prefix=".tmp-index-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(index, f, indent=2, sort_keys=True)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self.index_path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+
+    def mkwork(self):
+        return tempfile.mkdtemp(dir=self.path, prefix=".tmp-")
+
+
+def rmtree(path):
+    def onexc(func, p, exc):
+        try:
+            os.chmod(os.path.dirname(p), 0o755)
+            if os.path.isdir(p) and not os.path.islink(p):
+                os.chmod(p, 0o755)
+            func(p)
+        except OSError:
+            pass
+    if os.path.lexists(path):
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path, onexc=onexc)
+        else:
+            os.unlink(path)
+
+
+def owner_of_command(index, cmd, exclude=None):
+    for name, tool in index["tools"].items():
+        if name == exclude:
+            continue
+        for v in tool["versions"].values():
+            if cmd in v["commands"]:
+                return name
+    return None
+
+
+def wrapper_text(store, name, version, entry):
+    prefix = store.p("pkgs", name, version)
+    cmd_path, args = entry["argv"][0], entry["argv"][1:]
+    lines = [
+        "#!/bin/sh",
+        f"# Generated by the codebox tools installer for {name} {version}. Do not edit.",
+    ]
+    if entry["ld_library_path"]:
+        joined = ":".join(entry["ld_library_path"])
+        lines.append(f"LD_LIBRARY_PATH={shlex.quote(joined)}\"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"")
+        lines.append("export LD_LIBRARY_PATH")
+    for k, v in sorted(entry["env"].items()):
+        lines.append(f"{k}={shlex.quote(v)}")
+        lines.append(f"export {k}")
+    argv = " ".join(shlex.quote(a) for a in [os.path.join(prefix, cmd_path)] + args)
+    lines.append(f'exec {argv} "$@"')
+    return "\n".join(lines) + "\n"
+
+
+def write_file_atomic(path, text, mode):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-wrap-")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def sync_wrappers(store, index):
+    """Make bin/ match the index exactly: versioned wrappers and default wrappers."""
+    bindir = store.p("bin")
+    os.makedirs(bindir, exist_ok=True)
+    want = {}
+    for name, tool in index["tools"].items():
+        for version, v in tool["versions"].items():
+            for cmd, entry in v["commands"].items():
+                want[f"{cmd}@{version}"] = wrapper_text(store, name, version, entry)
+        d = tool.get("default")
+        if d in tool["versions"]:
+            for cmd, entry in tool["versions"][d]["commands"].items():
+                want[cmd] = wrapper_text(store, name, d, entry)
+    for fname, text in want.items():
+        path = os.path.join(bindir, fname)
+        try:
+            with open(path) as f:
+                if f.read() == text:
+                    continue
+        except OSError:
+            pass
+        write_file_atomic(path, text, 0o755)
+    for fname in os.listdir(bindir):
+        if fname not in want:
+            rmtree(os.path.join(bindir, fname))
+
+
+def gc_debs(store, index):
+    used = set()
+    for tool in index["tools"].values():
+        for v in tool["versions"].values():
+            for pkg, ver in v.get("debs", {}).items():
+                used.add((pkg, deb_dirname(ver)))
+    root = store.p("debs")
+    if not os.path.isdir(root):
+        return
+    for pkg in os.listdir(root):
+        pdir = os.path.join(root, pkg)
+        for ver in os.listdir(pdir):
+            if (pkg, ver) not in used:
+                rmtree(os.path.join(pdir, ver))
+        if not os.listdir(pdir):
+            os.rmdir(pdir)
+
+
+def refresh_tool_summary(tool):
+    d = tool.get("default")
+    tool["commands"] = sorted(tool["versions"][d]["commands"]) if d in tool["versions"] else []
+
+
+def parse_ref(ref, need_version):
+    name, sep, version = ref.partition("@")
+    if not NAME_RE.fullmatch(name):
+        raise Fail(f"invalid tool name {name!r}")
+    if sep and not VERSION_RE.fullmatch(version):
+        raise Fail(f"invalid version {version!r}")
+    if need_version and not version:
+        raise Fail(f"specify a version: {name}@VERSION")
+    return name, version or None
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_install(args):
+    name, version = parse_ref(args.ref, False)
+    cli_sha = None
+    if args.sha256:
+        cli_sha = args.sha256.lower().removeprefix("sha256:")
+        if not SHA256_RE.fullmatch(cli_sha):
+            raise Fail("--sha256 must be 64 hex digits")
+    recipe = get_recipe(args.recipes, name)
+    version = version or recipe.get("default_version")
+    if not version:
+        raise Fail(f"recipe {name} has no default_version; use {name}@VERSION")
+    if not VERSION_RE.fullmatch(version):
+        raise Fail(f"invalid version {version!r}")
+    if recipe["arch"] and machine() not in recipe["arch"]:
+        raise Fail(f"{name} is only available for {', '.join(recipe['arch'])} (this machine is {machine()})")
+
+    store = Store(args.store)
+    store.lock()
+    index = store.load()
+    tool = index["tools"].get(name)
+    if (tool and version in tool["versions"]) or os.path.lexists(store.p("pkgs", name, version)):
+        raise Fail(f"{name} {version} is already installed (remove it first with `remove {name}@{version}`)")
+    for cmd in recipe["commands"]:
+        owner = owner_of_command(index, cmd, exclude=name)
+        if owner:
+            raise Fail(f"command {cmd} is already provided by {owner}")
+
+    work = store.mkwork()
+    committed = []
+    try:
+        url, filename, expected, source = resolve_source(recipe, version, cli_sha)
+        info(f"Installing {name} {version} (checksum from {source})")
+        archive = os.path.join(work, "download", filename)
+        os.mkdir(os.path.dirname(archive))
+        digest = download(url, archive, expected)
+        payload = os.path.join(work, "payload")
+        unpack(recipe, version, archive, work, payload)
+        rmtree(os.path.dirname(archive))
+
+        real_payload = os.path.realpath(payload)
+        for cmd, argv in recipe["commands"].items():
+            target = os.path.realpath(os.path.join(payload, argv[0]))
+            if not (target + os.sep).startswith(real_payload + os.sep):
+                raise Fail(f"command {cmd}: {argv[0]} points outside the payload")
+            if not os.path.isfile(target) or not os.access(target, os.X_OK):
+                raise Fail(f"command {cmd}: {argv[0]} is not an executable file in the payload")
+
+        debs, staged = resolve_debs(store.path, recipe["debs"], work)
+
+        prefix = store.p("pkgs", name, version)
+        values = {"prefix": prefix, "store": store.path}
+        for pkg, ver in debs.items():
+            values[f"deb:{pkg}"] = store.p("debs", pkg, deb_dirname(ver))
+        env = {}
+        for k, v in recipe["env"].items():
+            def sub(m, k=k):
+                key = m.group(1)
+                if key not in values:
+                    raise Fail(f"bad placeholder {{{key}}} in [env] {k}"
+                               + (" (not a package this tool uses)" if key.startswith("deb:") else ""))
+                return values[key]
+            env[k] = re.sub(r"\{([^{}]+)\}", sub, v)
+        libdirs = []
+        for pkg, ver in sorted(debs.items()):
+            src = staged.get((pkg, ver)) or store.p("debs", pkg, deb_dirname(ver))
+            dst = store.p("debs", pkg, deb_dirname(ver))
+            libdirs += [os.path.join(dst, d) for d in deb_lib_dirs(src)]
+
+        commands = {cmd: {"argv": argv, "ld_library_path": libdirs, "env": env}
+                    for cmd, argv in recipe["commands"].items()}
+
+        # Commit: shared packages first, then the payload, then index and wrappers.
+        for (pkg, ver), src in sorted(staged.items()):
+            dst = store.p("debs", pkg, deb_dirname(ver))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.rename(src, dst)
+            committed.append(dst)
+        os.makedirs(os.path.dirname(prefix), exist_ok=True)
+        os.rename(payload, prefix)
+        committed.append(prefix)
+
+        tool = index["tools"].setdefault(name, {"versions": {}})
+        tool["description"] = recipe["description"]
+        tool["notes"] = recipe["notes"]
+        tool["versions"][version] = {
+            "installed_at": utc_now(),
+            "url": url,
+            "sha256": digest,
+            "commands": commands,
+            "debs": dict(sorted(debs.items())),
+            "recipe": find_recipes(args.recipes).get(name, ""),
+        }
+        tool["default"] = version
+        refresh_tool_summary(tool)
+        store.save(index)
+        committed = []
+        sync_wrappers(store, index)
+    except BaseException:
+        for path in reversed(committed):
+            rmtree(path)
+        raise
+    finally:
+        rmtree(work)
+    print(f"Installed {name} {version}: {', '.join(sorted(commands))} (default)")
+    if debs:
+        print(f"  Ubuntu packages: {len(debs)} ({len(staged)} newly added to the store)")
+
+
+def cmd_remove(args):
+    name, version = parse_ref(args.ref, True)
+    store = Store(args.store)
+    store.lock()
+    index = store.load()
+    tool = index["tools"].get(name)
+    if not tool or version not in tool["versions"]:
+        raise Fail(f"{name} {version} is not installed")
+    del tool["versions"][version]
+    if not tool["versions"]:
+        del index["tools"][name]
+    elif tool.get("default") == version:
+        tool["default"] = max(tool["versions"], key=lambda v: tool["versions"][v]["installed_at"])
+        refresh_tool_summary(tool)
+    store.save(index)
+    sync_wrappers(store, index)
+    rmtree(store.p("pkgs", name, version))
+    pdir = store.p("pkgs", name)
+    if os.path.isdir(pdir) and not os.listdir(pdir):
+        os.rmdir(pdir)
+    gc_debs(store, index)
+    msg = f"Removed {name} {version}"
+    if name in index["tools"]:
+        msg += f"; default is now {index['tools'][name]['default']}"
+    print(msg)
+
+
+def cmd_default(args):
+    name, version = parse_ref(args.ref, True)
+    store = Store(args.store)
+    store.lock()
+    index = store.load()
+    tool = index["tools"].get(name)
+    if not tool or version not in tool["versions"]:
+        raise Fail(f"{name} {version} is not installed")
+    tool["default"] = version
+    refresh_tool_summary(tool)
+    store.save(index)
+    sync_wrappers(store, index)
+    print(f"{name} now defaults to {version}: {', '.join(tool['commands'])}")
+
+
+def cmd_list(args):
+    index = Store(args.store).load()
+    tools = index["tools"]
+    if args.json:
+        out = []
+        for name in sorted(tools):
+            t = tools[name]
+            out.append({
+                "name": name,
+                "default": t.get("default"),
+                "description": t.get("description", ""),
+                "notes": t.get("notes", ""),
+                "commands": t.get("commands", []),
+                "versions": [
+                    {"version": v, "installed_at": e.get("installed_at"), "sha256": e.get("sha256"),
+                     "commands": sorted(e.get("commands", {})), "debs": e.get("debs", {})}
+                    for v, e in sorted(t["versions"].items(), key=lambda kv: kv[1].get("installed_at", ""))
+                ],
+            })
+        print(json.dumps(out, indent=2))
+        return
+    if not tools:
+        print("No tools installed.")
+        return
+    for name in sorted(tools):
+        t = tools[name]
+        versions = sorted(t["versions"], key=lambda v: t["versions"][v].get("installed_at", ""))
+        shown = ", ".join(f"{v} (default)" if v == t.get("default") else v for v in versions)
+        print(f"{name}  {shown}")
+        print(f"  commands: {', '.join(t.get('commands', []))}")
+        if t.get("notes"):
+            print(f"  notes: {t['notes']}")
+
+
+def cmd_recipes(args):
+    recipes = find_recipes(args.recipes)
+    try:
+        installed = Store(args.store).load()["tools"]
+    except Fail:
+        installed = {}
+    rows = []
+    for name, path in sorted(recipes.items()):
+        try:
+            r = load_recipe(path)
+        except Fail as e:
+            info(f"warning: {e}")
+            continue
+        rows.append({
+            "name": name,
+            "description": r["description"],
+            "default_version": r.get("default_version"),
+            "commands": sorted(r["commands"]),
+            "arch": r["arch"],
+            "path": path,
+            "installed": sorted(installed.get(name, {}).get("versions", {})),
+        })
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        print("No recipes found.")
+        return
+    width = max(len(r["name"]) for r in rows)
+    for r in rows:
+        extra = f" [installed: {', '.join(r['installed'])}]" if r["installed"] else ""
+        version = r["default_version"] or "-"
+        print(f"{r['name']:<{width}}  {version:<10}  {r['description']}{extra}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="tools-installer.py",
+                                 description="Manage the codebox shared tools store.")
+    ap.add_argument("--store", default=DEFAULT_STORE, help=f"store directory (default {DEFAULT_STORE})")
+    ap.add_argument("--recipes", default=DEFAULT_RECIPES, help="colon-separated recipe directories")
+    sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    p = sub.add_parser("install", help="install NAME[@VERSION]")
+    p.add_argument("ref", metavar="NAME[@VERSION]")
+    p.add_argument("--sha256", metavar="HASH", help="expected sha256 of the download")
+    p.set_defaults(func=cmd_install)
+    p = sub.add_parser("list", help="list installed tools")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_list)
+    p = sub.add_parser("recipes", help="list available recipes")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_recipes)
+    p = sub.add_parser("remove", help="remove NAME@VERSION")
+    p.add_argument("ref", metavar="NAME@VERSION")
+    p.set_defaults(func=cmd_remove)
+    p = sub.add_parser("default", help="make NAME@VERSION the default")
+    p.add_argument("ref", metavar="NAME@VERSION")
+    p.set_defaults(func=cmd_default)
+    args = ap.parse_args(argv)
+    os.umask(0o022)
+    try:
+        args.func(args)
+    except Fail as e:
+        if sys.stderr.isatty():
+            sys.stderr.write("\n")
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        where = f": {e.filename}" if e.filename else ""
+        print(f"Error: {e.strerror or e}{where}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Error: interrupted; the store was left unchanged", file=sys.stderr)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

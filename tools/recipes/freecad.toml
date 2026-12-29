@@ -1,0 +1,15 @@
+description = "FreeCAD parametric 3D CAD modeler (AppImage)"
+notes = "Headless: `freecadcmd -c \"exec(open('script.py').read())\"` (a script path passed as a plain argument is NOT run). The GUI (`freecad`) needs a display, which codebox does not have."
+default_version = "26.3"
+arch = ["x86_64"]
+format = "appimage"
+github_release = "FreeCAD/FreeCAD"
+github_tag = "{version}"
+asset = "FreeCAD_{version}-Linux-x86_64.AppImage"
+
+[commands]
+freecadcmd = ["AppRun", "freecadcmd"]
+freecad = ["AppRun", "freecad"]
+
+[checksums]
+"26.3" = "e2028091b1e4168ce75f62f49e9a6694932f7865911a712efed1368ee96c39b2"

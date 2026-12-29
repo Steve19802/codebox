@@ -53,7 +53,7 @@ read_env_value() {
 
 # Revision of the scripts baked into the image (must match the Dockerfile's
 # CODEBOX_IMAGE_REV); a mismatch triggers a rebuild so changes are picked up.
-CODEBOX_IMAGE_REV=6
+CODEBOX_IMAGE_REV=7
 
 # Lowercase a name and reduce it to a network alias: [a-z0-9-], no leading,
 # trailing or repeated dashes, at most 63 characters.
@@ -368,6 +368,116 @@ exchange_command() {
     esac
 }
 
+# Shared tools store: one directory per Ubuntu release and architecture of
+# the image, since installed packages and binaries only run there
+TOOLS_ROOT="$HOME/.local/share/codebox/tools"
+TOOLS_CONTAINER_DIR="/opt/codebox/tools"
+TOOLS_STORE_DIR=""
+
+# Set TOOLS_STORE_DIR to the store of image $1 ($TOOLS_ROOT/<codename>-<arch>).
+# The platform is read from the image once per image ID and cached. Returns
+# non-zero when the image does not exist or cannot be inspected.
+resolve_tools_store() {
+    local image="$1" image_id platform cache="$HOME/.cache/codebox/tools-platforms"
+    TOOLS_STORE_DIR=""
+    image_id=$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null) || return 1
+    [ -n "$image_id" ] || return 1
+    platform=$(awk -v id="$image_id" '$1==id {print $2; exit}' "$cache" 2>/dev/null || true)
+    if ! [[ "$platform" =~ ^[a-z0-9]+-[a-z0-9]+$ ]]; then
+        platform=$(docker run --rm --network none --user "$(id -u):$(id -g)" \
+            --cap-drop ALL --security-opt no-new-privileges --entrypoint sh "$image" \
+            -c '. /etc/os-release; echo "$VERSION_CODENAME-$(dpkg --print-architecture)"' 2>/dev/null) || return 1
+        [[ "$platform" =~ ^[a-z0-9]+-[a-z0-9]+$ ]] || return 1
+        if mkdir -p "$(dirname "$cache")" 2>/dev/null; then
+            { tail -n 19 "$cache" 2>/dev/null || true; printf '%s %s\n' "$image_id" "$platform"; } > "$cache.tmp.$$" \
+                && mv -f "$cache.tmp.$$" "$cache" || rm -f "$cache.tmp.$$"
+        fi
+    fi
+    TOOLS_STORE_DIR="$TOOLS_ROOT/$platform"
+}
+
+# codebox tools install|list|recipes|remove|default|path
+# Runs the installer in a short-lived container from the codebox image, with
+# the store mounted read-write at the path agents see it (read-only) at.
+tools_command() {
+    local sub="${1:-}"
+    [ $# -gt 0 ] && shift
+    case "$sub" in
+        install|list|recipes|remove|default|path) ;;
+        ""|-h|--help|help)
+            echo "Usage: codebox tools recipes [--json]                List the recipes that can be installed"
+            echo "       codebox tools install NAME[@VERSION] [--sha256 HASH]"
+            echo "                                                     Download and install a tool into the store"
+            echo "       codebox tools list [--json]                   List the installed tools"
+            echo "       codebox tools default NAME@VERSION            Make VERSION the default of NAME"
+            echo "       codebox tools remove NAME@VERSION             Remove an installed version"
+            echo "       codebox tools path                            Print the store directory on the host"
+            echo "Agents see the store read-only at $TOOLS_CONTAINER_DIR (TOOLS_ENABLED in .env)."
+            echo "User recipes: $TOOLS_ROOT/recipes (override built-in recipes by name)"
+            return 0
+            ;;
+        *)
+            exit_error "🛑 Error: unknown tools command '$sub' (expected install, list, recipes, remove, default or path)"
+            ;;
+    esac
+
+    # Same image as a normal launch (ENABLE_DOCKER selects the variant)
+    local enable_docker="${ENABLE_DOCKER:-}"
+    [ -n "$enable_docker" ] || enable_docker=$(read_env_value ENABLE_DOCKER)
+    local image="opencode-dev:latest"
+    [ "$enable_docker" = "true" ] && image="opencode-dev:docker"
+
+    local image_env image_uid image_gid image_rev
+    image_env=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image" 2>/dev/null || true)
+    if [ -z "$image_env" ]; then
+        exit_error "🛑 Error: the codebox image '$image' does not exist yet.
+   Run codebox once (in any project) to build it, then retry."
+    fi
+    resolve_tools_store "$image" \
+        || exit_error "🛑 Error: could not read the Ubuntu release and architecture of the image '$image'"
+    if [ "$sub" = "path" ]; then
+        printf '%s\n' "$TOOLS_STORE_DIR"
+        return 0
+    fi
+
+    image_uid=$(printf '%s\n' "$image_env" | awk -F= '$1=="UID"{print $2; exit}')
+    image_gid=$(printf '%s\n' "$image_env" | awk -F= '$1=="GID"{print $2; exit}')
+    image_rev=$(printf '%s\n' "$image_env" | awk -F= '$1=="CODEBOX_IMAGE_REV"{print $2; exit}')
+    if [ "$image_rev" != "$CODEBOX_IMAGE_REV" ] || [ "$image_uid" != "$(id -u)" ] || [ "$image_gid" != "$(id -g)" ]; then
+        exit_error "🛑 Error: the codebox image '$image' is outdated (image rev: ${image_rev:-none}, current: $CODEBOX_IMAGE_REV;
+   UID/GID: ${image_uid:-none}/${image_gid:-none}, current: $(id -u)/$(id -g)).
+   Run codebox once (in any project) to rebuild it, then retry."
+    fi
+
+    local builtin="$OPENCODE_DOCKER_DIR/tools/recipes"
+    [ -d "$builtin" ] || exit_error "🛑 Error: built-in recipes not found at $builtin"
+    mkdir -p "$TOOLS_STORE_DIR" "$TOOLS_ROOT/recipes"
+
+    local run_args=(--rm --init)
+    if [ -t 0 ] && [ -t 1 ]; then
+        run_args+=(-it -e TERM="${TERM:-xterm}")
+    fi
+    local var
+    for var in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; do
+        [ -n "${!var:-}" ] && run_args+=(-e "$var")
+    done
+
+    local status=0
+    docker run "${run_args[@]}" \
+        --user "$(id -u):$(id -g)" \
+        --cap-drop ALL \
+        --security-opt no-new-privileges \
+        -v "$TOOLS_STORE_DIR:$TOOLS_CONTAINER_DIR" \
+        -v "$builtin:/opt/codebox/recipes/builtin:ro" \
+        -v "$TOOLS_ROOT/recipes:/opt/codebox/recipes/user:ro" \
+        --entrypoint python3 \
+        "$image" /usr/local/lib/codebox/tools-installer.py \
+        --store "$TOOLS_CONTAINER_DIR" \
+        --recipes /opt/codebox/recipes/builtin:/opt/codebox/recipes/user \
+        "$sub" "$@" || status=$?
+    exit "$status"
+}
+
 # Fill the caller's DISPLAY_ARGS array with docker run arguments that forward
 # the host display session (used for clipboard access inside the container).
 # Mode: auto (default) | wayland | x11 | both | none
@@ -625,6 +735,8 @@ resolve_oc_state_instance_dir() {
 # Usage: codebox [options] [tool-arguments]
 #        codebox exchange status|stop [NET]|audit [--net NET] [--alias A] [--name TEXT] [--json]
 #                           Manage the file exchange of PROJECT_NETWORK instances
+#        codebox tools recipes|install NAME[@VERSION]|list|default NAME@VERSION|remove NAME@VERSION|path
+#                           Manage the shared tools store (read-only for agents)
 # Options:
 #   -n, --name NAME    Use NAME as the container root directory (temporary override)
 #   -u, --update       Rebuild docker and update OpenCode before starting container
@@ -653,10 +765,30 @@ resolve_oc_state_instance_dir() {
 #   With v2, OPENCODE_V2_STANDALONE=true (default: false) starts OpenCode with
 #   --standalone; override per session with --standalone / --no-standalone.
 main() {
+    # Path to your OpenCode Docker installation (script directory)
+    local SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+    local SCRIPT_PATH=""
+    if command -v realpath >/dev/null 2>&1; then
+        SCRIPT_PATH=$(realpath "$SCRIPT_SOURCE")
+    else
+        SCRIPT_PATH=$(readlink -f "$SCRIPT_SOURCE")
+    fi
+    local OPENCODE_DOCKER_DIR="$(dirname "$SCRIPT_PATH")"
+
+    if [ -z "$OPENCODE_DOCKER_DIR" ]; then
+        exit_error "🛑 Error: failed to resolve OpenCode Docker directory"
+    fi
+
     if [ "${1:-}" = "exchange" ]; then
         shift
         command -v docker >/dev/null 2>&1 || exit_error "🛑 Error: Docker is not installed or not on PATH."
         exchange_command "$@"
+        exit 0
+    fi
+    if [ "${1:-}" = "tools" ]; then
+        shift
+        command -v docker >/dev/null 2>&1 || exit_error "🛑 Error: Docker is not installed or not on PATH."
+        tools_command "$@"
         exit 0
     fi
 
@@ -755,26 +887,13 @@ main() {
         esac
     done
 
-    # Path to your OpenCode Docker installation (script directory)
-    local SCRIPT_SOURCE="${BASH_SOURCE[0]}"
-    local SCRIPT_PATH=""
-    if command -v realpath >/dev/null 2>&1; then
-        SCRIPT_PATH=$(realpath "$SCRIPT_SOURCE")
-    else
-        SCRIPT_PATH=$(readlink -f "$SCRIPT_SOURCE")
-    fi
-    local OPENCODE_DOCKER_DIR="$(dirname "$SCRIPT_PATH")"
-
-    if [ -z "$OPENCODE_DOCKER_DIR" ]; then
-        exit_error "🛑 Error: failed to resolve OpenCode Docker directory"
-    fi
-
     if [ "$HELP_REQUESTED" = true ]; then
         echo "---------------------------------------------------------------"
         echo "📦 codebox - OpenCode Docker Launcher"
         echo "---------------------------------------------------------------"
         echo "Usage: codebox [options] [tool-arguments]"
         echo "       codebox exchange status|stop [NET]|audit [--net NET] [--alias A] [--name TEXT] [--json]"
+        echo "       codebox tools recipes|install NAME[@VERSION]|list|default NAME@VERSION|remove NAME@VERSION|path"
         echo "Options:"
         echo "  -n, --name NAME    Use NAME as the container root directory (temporary override)"
         echo "  -u, --update       Rebuild docker and update OpenCode before starting container"
@@ -801,6 +920,8 @@ main() {
         echo "Docker   (set ENABLE_DOCKER in .env): isolated Docker inside codebox (runs under sysbox-runc)"
         echo "Exchange (set EXCHANGE_ENABLED in .env): file sharing on PROJECT_NETWORK, true (default) or false"
         echo "         manage it with: codebox exchange status|stop [NET]|audit"
+        echo "Tools    (set TOOLS_ENABLED in .env): shared tools store, read-only at $TOOLS_CONTAINER_DIR, true (default) or false"
+        echo "         manage it with: codebox tools recipes|install|list|default|remove|path"
         echo "---------------------------------------------------------------"
     fi
 
@@ -1206,6 +1327,17 @@ main() {
         EXCHANGE_HOST_DIR="$HOME/.local/share/codebox/exchange/$PROJECT_NETWORK_VALUE"
     fi
 
+    # Shared tools store, mounted read-only (resolved once the image exists).
+    # TOOLS_ENABLED priority: 1. shell environment, 2. .env, 3. true
+    local TOOLS_ENABLED_VALUE="${TOOLS_ENABLED:-}"
+    if [ -z "$TOOLS_ENABLED_VALUE" ]; then
+        TOOLS_ENABLED_VALUE=$(read_env_value TOOLS_ENABLED)
+    fi
+    TOOLS_ENABLED_VALUE="${TOOLS_ENABLED_VALUE:-true}"
+    if [ "$TOOLS_ENABLED_VALUE" != "true" ] && [ "$TOOLS_ENABLED_VALUE" != "false" ]; then
+        exit_error "🛑 Error: TOOLS_ENABLED must be 'true' or 'false' (got: $TOOLS_ENABLED_VALUE)"
+    fi
+
     # Ensure host directory for Antigravity CLI (agy) data persists across sessions
     if [ "$LAUNCHER" = "agy" ] && [ ! -d "$HOME/.gemini" ]; then
         echo "------------------------------------------------------------------------"
@@ -1454,6 +1586,19 @@ main() {
         run_docker_prune "$PRUNE_MAX_AGE"
     fi
 
+    # The store depends on the image's Ubuntu release and architecture. A
+    # problem here only costs the tools, not the launch.
+    local TOOLS_STORE="" TOOLS_MOUNT_ARGS=()
+    if [ "$TOOLS_ENABLED_VALUE" = "true" ]; then
+        if resolve_tools_store "$IMAGE_NAME" && mkdir -p "$TOOLS_STORE_DIR" 2>/dev/null; then
+            TOOLS_STORE="$TOOLS_STORE_DIR"
+            TOOLS_MOUNT_ARGS=(-v "${TOOLS_STORE}:${TOOLS_CONTAINER_DIR}:ro")
+        else
+            echo "⚠️  Warning: could not prepare the shared tools store under $TOOLS_ROOT; continuing without it"
+            echo ""
+        fi
+    fi
+
     # Check if HOST_OPENCODE_CONFIG_DIR is set in .env
     local HOST_OPENCODE_CONFIG_DIR=$(read_env_value HOST_OPENCODE_CONFIG_DIR)
     if [ -n "$HOST_OPENCODE_CONFIG_DIR" ]; then
@@ -1584,6 +1729,9 @@ main() {
         if [ "$ENABLE_DOCKER" = "true" ] && [ -n "$DOCKER_DATA_VOLUME" ]; then
             echo "   - [DockerData] volume ${DOCKER_DATA_VOLUME} → /var/lib/docker"
         fi
+        if [ -n "$TOOLS_STORE" ]; then
+            echo "   - [Tools]    ${TOOLS_STORE} → ${TOOLS_CONTAINER_DIR} (read-only)"
+        fi
         if [ "$OAUTH_ENABLED" = true ]; then
             echo "   OAuth callback: http://127.0.0.1:1455"
         fi
@@ -1640,6 +1788,7 @@ main() {
         -e CODEBOX_NETWORK="$PROJECT_NETWORK_VALUE"
         -e CODEBOX_EXCHANGE="$([ "$USE_EXCHANGE" = true ] && echo 1 || true)"
         -e CODEBOX_EXCLUDES="$EXCLUDES_VALUE"
+        -e CODEBOX_TOOLS="$([ -n "$TOOLS_STORE" ] && echo 1 || true)"
         -e CODEBOX_DOCKER="$([ "$ENABLE_DOCKER" = true ] && echo 1 || true)"
         -e CODEBOX_DOCKER_PERSISTENT="$([ "$ENABLE_DOCKER" = true ] && [ -n "$DOCKER_DATA_VOLUME" ] && echo 1 || true)"
         -e CODEBOX_OPENCODE_CONFIG="$([ -n "$HOST_OPENCODE_CONFIG_DIR" ] && echo host || echo ephemeral)"
@@ -1716,6 +1865,7 @@ main() {
         "${STATE_MOUNT_ARGS[@]}"
         -v "${HOST_OC_CACHE}:/home/${USERNAME}/.cache/opencode"
         "${CLAUDE_MOUNT_ARGS[@]}"
+        "${TOOLS_MOUNT_ARGS[@]}"
         -e TERM="$TERM"
         -e COLORTERM="truecolor"
         "${DISPLAY_ARGS[@]}"

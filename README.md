@@ -16,6 +16,7 @@ A bash script that runs OpenCode in a Docker container. It dynamically mounts yo
 - **Docker inside CodeBox** - Optional private Docker daemon under the Sysbox runtime, without access to the host's Docker (see [Sysbox Runtime](#sysbox-runtime-and-docker-inside-codebox))
 - **Agent-to-agent prompts** - Instances on a Docker network can send prompts to each other with `codebox-send` (see [`--expose`](#agent-to-agent-prompts---expose))
 - **Audited file sharing** - Instances on a Docker network share files through an exchange that logs every access (see [Sharing Files](#sharing-files-between-instances))
+- **Shared tools** - Heavy tools (Blender, FreeCAD) installed once on the host and mounted read-only into every instance (see [Shared Tools](#shared-tools))
 - **OAuth authentication support** - Built-in port forwarding for OpenAI and GitHub Copilot sign-in
 - **Customizable config directory** - Mount your own OpenCode config for dotfiles integration
 - **Bash debug mode** - Open an interactive shell for troubleshooting with `--bash`
@@ -164,6 +165,7 @@ codebox --update --version
 ---------------------------------------------------------------
 Usage: codebox [options] [tool-arguments]
        codebox exchange status|stop [NET]|audit [--net NET] [--alias A] [--name TEXT] [--json]
+       codebox tools recipes|install NAME[@VERSION]|list|default NAME@VERSION|remove NAME@VERSION|path
 Options:
   -n, --name NAME    Use NAME as the container root directory (temporary override)
   -u, --update       Rebuild docker and update OpenCode before starting container
@@ -190,6 +192,8 @@ Runtime  (set CODEBOX_RUNTIME in .env): default runc, or sysbox-runc
 Docker   (set ENABLE_DOCKER in .env): isolated Docker inside codebox (runs under sysbox-runc)
 Exchange (set EXCHANGE_ENABLED in .env): file sharing on PROJECT_NETWORK, true (default) or false
          manage it with: codebox exchange status|stop [NET]|audit
+Tools    (set TOOLS_ENABLED in .env): shared tools store, read-only at /opt/codebox/tools, true (default) or false
+         manage it with: codebox tools recipes|install|list|default|remove|path
 ---------------------------------------------------------------
 ```
 
@@ -281,7 +285,7 @@ The `codebox` function:
 
 At startup, the container writes `~/.codebox/environment.md` describing this instance to the agent: the
 container is disposable and only the project folder persists, there is no root/sudo/apt, which workspace paths
-are hidden, whether a private Docker daemon is available, and, on a `PROJECT_NETWORK`, its alias and the tools
+are hidden, whether a private Docker daemon is available, which [shared tools](#shared-tools) are installed, and, on a `PROJECT_NETWORK`, its alias and the tools
 that apply (`codebox-put`/`-get`/`-ls`, `codebox-send`, whether it is exposed).
 
 - **OpenCode** loads it through the `instructions` field of `OPENCODE_CONFIG_CONTENT`, merged with any value you
@@ -338,6 +342,7 @@ OpenCode host directories use the `opencode2` suffix described above). `dev` is 
 | `~/.claude.json` | `/home/dev/.claude.json` | Claude Code app state/onboarding (only when `ENABLE_CLAUDE_CLI=true`; not used with a [custom config directory](#claude-code-cli)) |
 | Wayland socket, `/tmp/.X11-unix`, X11 cookie | Same paths / `/tmp/.codebox.Xauthority` | [Clipboard](#clipboard) (per `DISPLAY_FORWARDING`) |
 | Docker volume `DOCKER_DATA_VOLUME` | `/var/lib/docker` | Inner Docker data (only with `ENABLE_DOCKER=true` and the volume set) |
+| `~/.local/share/codebox/tools/<codename>-<arch>/` (read-only) | `/opt/codebox/tools` | [Shared tools](#shared-tools) (unless `TOOLS_ENABLED=false`) |
 
 The exchange folder (`~/.local/share/codebox/exchange/<network>/`) is mounted only into the exchange container,
 never into agent containers. Set `SHOW_MOUNTS=false` in `.env` to hide the mount list printed at startup.
@@ -749,6 +754,36 @@ other way data can move between instances: the OpenCode session database
 (`~/.local/share/opencode2`) is shared by all containers, `codebox-send` lets agents exchange text (visible in
 the session history), and agents with internet access can use outside services.
 
+## Shared Tools
+
+Heavy tools such as Blender or FreeCAD are installed once on the host, into a **tools store** that every codebox
+instance mounts read-only at `/opt/codebox/tools`. Agents no longer copy them into each project, installed tools
+survive the disposable containers, and agents cannot change or break them.
+
+```bash
+# On the host
+codebox tools recipes                    # tools that can be installed
+codebox tools install blender            # the recipe's default version; blender@VERSION for another one
+codebox tools list                       # installed tools and versions
+codebox tools default blender@4.2.3      # version used when an agent asks for "blender"
+codebox tools remove blender@4.2.3
+codebox tools path                       # the store directory on the host
+```
+
+- **Installing:** `codebox tools` runs the installer in a short-lived container from the codebox image, as your
+  user with no capabilities, and with the store mounted read-write at the same `/opt/codebox/tools` path that
+  agents see (some tools embed their install path). It needs network access for the downloads. The image must
+  exist and be current: run `codebox` once first if it asks you to.
+- **Recipes:** built-in recipes (Blender and FreeCAD) live in [`tools/recipes/`](tools/recipes/README.md), which
+  also documents the recipe format. Your own recipes go in `~/.local/share/codebox/tools/recipes/`; a user recipe
+  replaces a built-in one with the same name.
+- **Store:** `~/.local/share/codebox/tools/<codename>-<arch>/`, one per Ubuntu release and architecture of the
+  image (for example `noble-amd64`), since installed packages and binaries only run there. If the image moves to
+  another Ubuntu release, tools are installed again into a new store.
+- **Agents:** their [environment notes](#agent-environment-context) list the installed tools. Agents cannot install
+  tools themselves yet; ask them to tell you which tool they need.
+- Set `TOOLS_ENABLED=false` in `.env` (or `TOOLS_ENABLED=false codebox`) to launch without the store.
+
 ## Updating OpenCode
 
 To update to the latest version of the currently selected channel:
@@ -849,6 +884,8 @@ The setup automatically adapts to each system's UID/GID:
 - `codebox-send` - Send a prompt to an exposed instance ([agent-to-agent prompts](#agent-to-agent-prompts---expose))
 - `codebox-put`, `codebox-get`, `codebox-ls` - Share files through the exchange ([sharing files](#sharing-files-between-instances))
 - `exchange.py` - The exchange service
+- `tools-installer.py` - Installs tools into the [shared tools](#shared-tools) store (run by `codebox tools`)
+- `tools/recipes/` - Built-in tool recipes and the recipe format ([README](tools/recipes/README.md))
 - `wl-paste` - Clipboard helper installed into the image at `~/.local/bin/wl-paste`
 - `dotfiles/` - Shell configuration copied into the image (`docker.bashrc`)
 - `config.opencode.example/` - Example OpenCode config directory ([details](#opencode-config-directory))
@@ -865,6 +902,7 @@ The setup automatically adapts to each system's UID/GID:
 - `.env` file excluded from git
 - Workspace files and folders can be [hidden from the container](#hiding-workspace-paths)
 - Files are shared between instances only through an [audited exchange](#sharing-files-between-instances) that agents cannot bypass
+- The [shared tools](#shared-tools) store is read-only for agents; only `codebox tools` on the host writes to it
 - No host Docker socket and no published ports (except `127.0.0.1:1455` with `--oauth`)
 - **Secrets are visible inside the container:** every variable in `.env` (API keys, `OPENCODE_SERVER_PASSWORD`)
   is passed to the container as an environment variable, and the mounted tool directories hold auth tokens. The

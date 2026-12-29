@@ -15,10 +15,56 @@ trap 'warn "could not write ${OUT}; the agent will not be told about the codebox
 
 workspace="${CODEBOX_WORKSPACE:-$PWD}"
 instance="${CODEBOX_INSTANCE:-}"
+TOOLS_DIR=/opt/codebox/tools
 
 has_send_password() {
     [ -n "${OPENCODE_SERVER_PASSWORD:-}" ] || [ -n "${OPENCODE_PASSWORD:-}" ] \
         || [ -s "$HOME/.codebox/server-password" ]
+}
+
+# One "- `name` version: commands — notes" line per installed tool; prints
+# nothing when the index is missing, empty or unreadable.
+installed_tools() {
+    python3 -I - "$TOOLS_DIR/index.json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        tools = json.load(f)["tools"]
+    for name in sorted(tools):
+        t = tools[name]
+        cmds = ", ".join(f"`{c}`" for c in t.get("commands", []))
+        line = f"- `{name}` {t.get('default', '?')}: {cmds}"
+        if t.get("notes"):
+            line += f". {t['notes']}"
+        print(line)
+except Exception:
+    pass
+PY
+}
+
+tools_section() {
+    local list
+    list=$(installed_tools)
+    echo
+    echo "## Shared tools"
+    echo
+    cat <<EOF
+Tools in \`${TOOLS_DIR}/bin\` (on PATH) are shared by all codebox instances and kept between sessions; the store is read-only. Run \`<command>@<version>\` for a version other than the default.
+EOF
+    if [ -n "$list" ]; then
+        echo
+        echo "Installed:"
+        echo
+        printf '%s\n' "$list"
+    else
+        echo
+        echo "No shared tools are installed yet."
+    fi
+    echo
+    cat <<EOF
+- If a tool you need is missing, ask the user to install it with \`codebox tools install NAME\` (\`codebox tools recipes\` lists what is available) instead of downloading or copying it into the project.
+- Language packages (npm, pip, ...) are not shared tools: keep project dependencies inside the project; anything installed outside it lasts only for this session.
+EOF
 }
 
 generate() {
@@ -49,6 +95,10 @@ EOF
         else
             echo "- \`docker\` (with buildx and compose) is available and private to this container. Its images, containers and build cache are lost when the session ends."
         fi
+    fi
+
+    if [ "${CODEBOX_TOOLS:-}" = "1" ]; then
+        tools_section
     fi
 
     [ -n "${CODEBOX_NETWORK:-}" ] || return 0

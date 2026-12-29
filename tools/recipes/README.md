@@ -1,0 +1,72 @@
+# Tool recipes
+
+A recipe tells `codebox tools install` how to download, verify and expose one tool in the
+[shared tools store](../../README.md#shared-tools). Each recipe is a `<name>.toml` file.
+
+- **Built-in recipes** live in this directory (`blender`, `freecad`).
+- **Your recipes** live in `~/.local/share/codebox/tools/recipes/`. A recipe there overrides a built-in one with
+  the same name.
+
+Agents cannot change recipes: both directories are mounted read-only, and only `codebox tools` (run on the host)
+installs anything.
+
+## Example
+
+```toml
+description = "Blender 3D creation suite (portable Linux build)"
+notes = "Headless only: `blender -b -P script.py`."
+default_version = "5.3.1"
+arch = ["x86_64"]
+url = "https://download.blender.org/release/Blender{major_minor}/blender-{version}-linux-x64.tar.xz"
+format = "tar"
+strip_components = 1
+checksum_url = "https://download.blender.org/release/Blender{major_minor}/blender-{version}.sha256"
+debs = ["libx11-6", "libxext6", "libxrender1", "libxfixes3", "libxi6", "libxkbcommon0", "libsm6", "libgl1"]
+
+[commands]
+blender = "blender"
+
+[checksums]
+"5.3.1" = "32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe"
+```
+
+## Fields
+
+| Field | Meaning |
+|---|---|
+| `name` | Optional; must match the file name |
+| `description` | One line, shown by `codebox tools recipes` |
+| `notes` | One or two lines for the agent, such as how to run the tool headless. Shown in the agent's environment notes |
+| `default_version` | Used when `install` gets no `@VERSION` |
+| `arch` | Optional list (`uname -m` values); the install is refused on other machines |
+| `url` | Download URL template |
+| `format` | `tar` (any compression), `zip`, `appimage` (unpacked once with `--appimage-extract`, so no FUSE is needed) or `file` (a single executable) |
+| `strip_components` | `tar`/`zip`: leading path components to drop |
+| `file_name` | `file`: name of the executable in the store (default: the URL's file name) |
+| `debs` | Ubuntu packages the tool needs. Only those the codebox image lacks are fetched, from the signed Ubuntu archive, and unpacked without root |
+| `[commands]` | Command name → path inside the tool, or an array: path followed by fixed leading arguments (`freecadcmd = ["AppRun", "freecadcmd"]`) |
+| `[env]` | Extra environment variables the command wrappers set |
+
+Placeholders in `url`, `checksum_url`, `github_tag`, `asset` and `file_name`: `{version}`, `{major}`, `{minor}`,
+`{patch}`, `{major_minor}`, `{arch}`. Placeholders in `[env]` values: `{prefix}` (the tool's folder), `{store}`,
+`{deb:PKG}` (the folder of an unpacked package this tool uses).
+
+## Checksums
+
+A checksum is mandatory; the download is verified while it streams and the install is refused on a mismatch.
+Sources, tried in this order:
+
+1. `codebox tools install NAME@VERSION --sha256 HASH`
+2. A `[checksums]` table: `"5.3.1" = "<sha256>"`
+3. `checksum_url`: a `sha256sum`-style file; the line for the downloaded file name is used
+4. `github_release = "owner/repo"` with `github_tag` (default `"{version}"`) and `asset` (default: the URL's file
+   name): the `digest` GitHub publishes for the release asset. With `github_release`, `url` is optional
+
+Set `GITHUB_TOKEN` in the host shell to avoid GitHub API rate limits.
+
+## How commands are exposed
+
+Each command gets a wrapper in the store's `bin/` (on the agents' `PATH`): `bin/<command>` runs the default
+version, `bin/<command>@<version>` a specific one. A wrapper adds the tool's Ubuntu package libraries to
+`LD_LIBRARY_PATH`, applies `[env]`, and runs the command. Only that tool and the programs it starts see these
+variables.
