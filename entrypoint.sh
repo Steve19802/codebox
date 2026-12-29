@@ -50,6 +50,48 @@ if [ -n "${CODEBOX_EXCHANGE_TOKEN:-}" ]; then
     ) || echo "⚠️  Warning: could not store the exchange token for codebox-put/-get/-ls" >&2
 fi
 
+# Tell the agent about this instance (ephemeral container, what persists, which
+# codebox tools apply). Kept in the container's filesystem, never in the
+# workspace or a host-mounted config dir.
+codebox_env_file="$HOME/.codebox/environment.md"
+if command -v codebox-context >/dev/null 2>&1; then
+    codebox-context || true
+else
+    echo "⚠️  Warning: codebox-context not found; the agent will not be told about the codebox environment" >&2
+fi
+
+if [ -f "$codebox_env_file" ]; then
+    # Merged into any OPENCODE_CONFIG_CONTENT the user set; OpenCode unions
+    # "instructions" across config layers.
+    user_config="${OPENCODE_CONFIG_CONTENT:-}"
+    [ -n "$user_config" ] || user_config='{}'
+    if printf '%s' "$user_config" | jq -e 'type == "object"' >/dev/null 2>&1; then
+        if merged=$(printf '%s' "$user_config" | jq -c --arg f "$codebox_env_file" \
+            '.instructions = ((.instructions // []) | if type == "array" then . else [.] end
+                              | if index([$f]) then . else . + [$f] end)'); then
+            export OPENCODE_CONFIG_CONTENT="$merged"
+        else
+            echo "⚠️  Warning: could not add the codebox environment to OPENCODE_CONFIG_CONTENT" >&2
+        fi
+    else
+        echo "⚠️  Warning: OPENCODE_CONFIG_CONTENT is not a valid JSON object; leaving it untouched (the agent will not be told about the codebox environment)" >&2
+    fi
+    unset user_config merged
+fi
+
+# Without a global AGENTS.md, OpenCode falls back to ~/.claude/CLAUDE.md, which is
+# the host's when the Claude CLI is enabled. Only in an ephemeral config dir.
+if [ "${CODEBOX_OPENCODE_CONFIG:-}" = "ephemeral" ]; then
+    opencode_agents="${OPENCODE_CONFIG_DIR:-$HOME/.config/opencode}/AGENTS.md"
+    if [ ! -e "$opencode_agents" ]; then
+        {
+            mkdir -p "$(dirname "$opencode_agents")" \
+            && printf '%s\n' "<!-- Created by codebox so OpenCode does not fall back to ~/.claude/CLAUDE.md. Ephemeral: discarded with the container. -->" > "$opencode_agents"
+        } 2>/dev/null || echo "⚠️  Warning: could not create $opencode_agents; OpenCode may load ~/.claude/CLAUDE.md" >&2
+    fi
+    unset opencode_agents
+fi
+
 # Check if the first argument is bash (for bash mode)
 if [ "$1" = "bash" ] || [ "$1" = "/bin/bash" ]; then
     exec "$@"
@@ -65,7 +107,17 @@ if [ "${CODEBOX_MODE:-opencode}" = "agy" ] && command -v agy >/dev/null 2>&1; th
 fi
 
 # Launch Claude Code when codebox.sh routes it through this script (Docker mode)
+# The system prompt survives /compact, so the environment notes go there.
 if [ "${CODEBOX_MODE:-opencode}" = "claude" ]; then
+    if [ -f "$codebox_env_file" ]; then
+        for arg in "$@"; do
+            case "$arg" in
+                --append-system-prompt|--append-system-prompt=*|--append-system-prompt-file|--append-system-prompt-file=*)
+                    exec claude "$@" ;;
+            esac
+        done
+        exec claude --append-system-prompt-file "$codebox_env_file" "$@"
+    fi
     exec claude "$@"
 fi
 

@@ -341,6 +341,12 @@ RUN chmod +x /home/${USERNAME}/.local/bin/codebox-send
 COPY --chown=${UID}:${GID} codebox-put codebox-get codebox-ls /home/${USERNAME}/.local/bin/
 RUN chmod +x /home/${USERNAME}/.local/bin/codebox-put /home/${USERNAME}/.local/bin/codebox-get /home/${USERNAME}/.local/bin/codebox-ls
 
+# ========================================
+# Copy codebox-context (describes this instance to the agent at startup)
+# ========================================
+COPY --chown=${UID}:${GID} codebox-context /home/${USERNAME}/.local/bin/codebox-context
+RUN chmod +x /home/${USERNAME}/.local/bin/codebox-context
+
 # TODO:
 # in .env have option for custom gitconfig, gitignore, bash_aliases paths
 # then copy from those paths instead of symlinking from dotfiles (below)
@@ -394,10 +400,10 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 
 # ========================================
 # Revision of the scripts baked into the image (entrypoint.sh, codebox-send,
-# exchange.py and its clients). codebox.sh rebuilds the image when this differs
-# from its CODEBOX_IMAGE_REV.
+# codebox-context, exchange.py and its clients, docker.bashrc). codebox.sh
+# rebuilds the image when this differs from its CODEBOX_IMAGE_REV.
 # ========================================
-ENV CODEBOX_IMAGE_REV=5
+ENV CODEBOX_IMAGE_REV=6
 
 # ========================================
 # Set OpenCode as the entrypoint

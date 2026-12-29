@@ -17,3 +17,22 @@ if (( EUID == 0 )); then
 else
   PS1="[\u@\[\e[38;5;208m\]${CUSTOM_HOST}\[\e[00m\]: \[\033[01;34m\]\W\[\033[00m\]]\$ "
 fi
+
+# Give Claude Code the codebox environment notes (written by entrypoint.sh via
+# codebox-context) unless the caller passes its own appended system prompt.
+# The function keyword keeps a user alias named claude from breaking this.
+function claude {
+  local arg
+  if [ -f "$HOME/.codebox/environment.md" ]; then
+    for arg in "$@"; do
+      case "$arg" in
+        --append-system-prompt|--append-system-prompt=*|--append-system-prompt-file|--append-system-prompt-file=*)
+          command claude "$@"
+          return ;;
+      esac
+    done
+    command claude --append-system-prompt-file "$HOME/.codebox/environment.md" "$@"
+  else
+    command claude "$@"
+  fi
+}

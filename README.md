@@ -275,6 +275,23 @@ The `codebox` function:
 - Mounts your OpenCode config, auth, and history
 - Refuses to run in protected directories unless `--force` is given (see [Protected Directories](#protected-directories))
 - Checks for `.env` file and guides you if missing
+- Tells the agent about its environment (see [Agent Environment Context](#agent-environment-context))
+
+### Agent Environment Context
+
+At startup, the container writes `~/.codebox/environment.md` describing this instance to the agent: the
+container is disposable and only the project folder persists, there is no root/sudo/apt, which workspace paths
+are hidden, whether a private Docker daemon is available, and, on a `PROJECT_NETWORK`, its alias and the tools
+that apply (`codebox-put`/`-get`/`-ls`, `codebox-send`, whether it is exposed).
+
+- **OpenCode** loads it through the `instructions` field of `OPENCODE_CONFIG_CONTENT`, merged with any value you
+  set in `.env`.
+- **Claude Code** loads it with `--append-system-prompt-file`, so it survives compaction. In `codebox --bash`, a
+  `claude` shell function applies the same flag.
+
+The file lives only inside the container; it is never written to the workspace or to a host config directory.
+You no longer need a codebox section in your `AGENTS.md`; remove it if you copied one from an older
+`config.opencode.example/AGENTS.md`.
 
 ## OpenCode Directories
 
@@ -384,6 +401,16 @@ HOST_OPENCODE_CONFIG_DIR=/home/your-username/.config/opencode
 ```
 
 For details on supported files, directory structure, and precedence, see `config.opencode.example/README.md` and the `OpenCode Config Directory` section in `.env.example`.
+
+**Global `AGENTS.md` and `~/.claude/CLAUDE.md`:** without a global `AGENTS.md`, OpenCode falls back to
+`~/.claude/CLAUDE.md`, which is mounted when `ENABLE_CLAUDE_CLI=true`.
+
+- **`HOST_OPENCODE_CONFIG_DIR` not set:** the config directory lives only in the container, and CodeBox writes a
+  placeholder `AGENTS.md` there so OpenCode does not pick up your host `~/.claude/CLAUDE.md`.
+- **`HOST_OPENCODE_CONFIG_DIR` set:** CodeBox does not write into it, so without an `AGENTS.md` OpenCode falls back to
+  `~/.claude/CLAUDE.md` exactly as on the host. Add an `AGENTS.md` (even a short one) to avoid that.
+  `OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1` in `.env` also works, but it disables the fallback to a project's
+  `CLAUDE.md` too.
 
 ### Antigravity CLI (agy)
 
@@ -818,6 +845,7 @@ The setup automatically adapts to each system's UID/GID:
 - `Dockerfile` - Container definition with multi-arch support
 - `codebox.sh` - Main script for building and running the container
 - `entrypoint.sh` - Container entrypoint (server mode, Docker-in-Docker, secrets for the helper commands)
+- `codebox-context` - Writes the [agent environment context](#agent-environment-context) at container start
 - `codebox-send` - Send a prompt to an exposed instance ([agent-to-agent prompts](#agent-to-agent-prompts---expose))
 - `codebox-put`, `codebox-get`, `codebox-ls` - Share files through the exchange ([sharing files](#sharing-files-between-instances))
 - `exchange.py` - The exchange service

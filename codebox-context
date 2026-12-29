@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Describe this codebox instance to the agent: writes $HOME/.codebox/environment.md,
+# which entrypoint.sh hands to OpenCode (instructions) and Claude Code (system prompt).
+set -Eeuo pipefail
+
+PROG=codebox-context
+OUT="$HOME/.codebox/environment.md"
+TMP=""
+
+warn() {
+    echo "⚠️  Warning: ${PROG}: $*" >&2
+}
+
+trap 'warn "could not write ${OUT}; the agent will not be told about the codebox environment"; rm -f "$TMP"; exit 1' ERR
+
+workspace="${CODEBOX_WORKSPACE:-$PWD}"
+instance="${CODEBOX_INSTANCE:-}"
+
+has_send_password() {
+    [ -n "${OPENCODE_SERVER_PASSWORD:-}" ] || [ -n "${OPENCODE_PASSWORD:-}" ] \
+        || [ -s "$HOME/.codebox/server-password" ]
+}
+
+generate() {
+    cat <<EOF
+# Codebox environment
+
+You are running inside codebox, a disposable container that is deleted when the session ends.
+
+- Only the project folder \`${workspace}\` persists (with its git history). Everything else (home directory, /tmp, installed packages, global npm/pip installs, caches) is lost on exit.
+- Keep anything that must survive inside the project folder, and keep temporary files out of it (or out of git).
+- There is no root access: sudo and apt are unavailable. User-level installs only last for this session; if a tool is needed permanently, ask the user to add it to the codebox image.
+EOF
+
+    local excludes=() line
+    while IFS= read -r line; do
+        [ -n "$line" ] && excludes+=("$line")
+    done <<< "${CODEBOX_EXCLUDES:-}"
+    if [ "${#excludes[@]}" -gt 0 ]; then
+        echo "- These paths in the project folder are intentionally hidden by the user (empty and read-only); do not try to recreate or work around them:"
+        for line in "${excludes[@]}"; do
+            echo "  - \`${line}\`"
+        done
+    fi
+
+    if [ "${CODEBOX_DOCKER:-}" = "1" ]; then
+        if [ "${CODEBOX_DOCKER_PERSISTENT:-}" = "1" ]; then
+            echo "- \`docker\` (with buildx and compose) is available and private to this container. Images and build cache are kept between sessions; containers stop when the session ends."
+        else
+            echo "- \`docker\` (with buildx and compose) is available and private to this container. Its images, containers and build cache are lost when the session ends."
+        fi
+    fi
+
+    [ -n "${CODEBOX_NETWORK:-}" ] || return 0
+
+    local exchange=false send=false exposed=false
+    [ "${CODEBOX_EXCHANGE:-}" = "1" ] && exchange=true
+    has_send_password && send=true
+    [ -n "${CODEBOX_SERVE_PORT:-}" ] && exposed=true
+
+    echo
+    echo "## Other codebox instances"
+    echo
+    if [ -n "$instance" ]; then
+        echo "You are \`${instance}\`. Other agents run in their own codebox instances with their own projects; they cannot see your files, nor you theirs."
+    else
+        echo "Other agents run in their own codebox instances with their own projects; they cannot see your files, nor you theirs."
+    fi
+    if ! $exchange && ! $send && ! $exposed; then
+        return 0
+    fi
+    echo
+    if $exchange; then
+        cat <<EOF
+- \`codebox-put FILE [NAME]\`: publish a file for the other instances (stored as \`${instance:-<your alias>}/NAME\`, versioned).
+- \`codebox-ls [PREFIX]\`: list published files.
+- \`codebox-get ALIAS/NAME[@VERSION] [DEST]\`: fetch a published file (its checksum is verified).
+EOF
+    fi
+    if $send; then
+        echo "- \`codebox-send PEER \"prompt\"\`: ask the agent in another codebox instance (an exposed one) to do something in its project, and print its reply. Continue the conversation with \`--session ID\`."
+    fi
+    if $exposed; then
+        echo "- Other agents can send you prompts; they appear as separate sessions in this project."
+    fi
+    echo
+    if $exchange; then
+        if $send; then
+            echo "Use the exchange (\`codebox-put\` / \`codebox-get\`) to pass files between instances, not \`codebox-send\` replies. Each command has \`--help\`."
+        else
+            echo "Use the exchange to pass files between instances. Each command has \`--help\`."
+        fi
+    elif $send; then
+        echo "Run \`codebox-send --help\` for all options."
+    fi
+}
+
+mkdir -p "$(dirname "$OUT")"
+TMP=$(mktemp "${OUT}.XXXXXX")
+generate > "$TMP"
+chmod 0644 "$TMP"
+mv -f "$TMP" "$OUT"

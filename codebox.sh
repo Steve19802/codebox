@@ -53,7 +53,7 @@ read_env_value() {
 
 # Revision of the scripts baked into the image (must match the Dockerfile's
 # CODEBOX_IMAGE_REV); a mismatch triggers a rebuild so changes are picked up.
-CODEBOX_IMAGE_REV=5
+CODEBOX_IMAGE_REV=6
 
 # Lowercase a name and reduce it to a network alias: [a-z0-9-], no leading,
 # trailing or repeated dashes, at most 63 characters.
@@ -1630,6 +1630,21 @@ main() {
         fi
     fi
 
+    # Facts about this instance for codebox-context, which entrypoint.sh runs
+    # to tell the agent about its environment. Each is set explicitly (empty
+    # when not applicable) so values in .env cannot override them.
+    local EXCLUDES_VALUE
+    EXCLUDES_VALUE=$(IFS=$'\n'; printf '%s' "${EXCLUDED_PATHS[*]}")
+    local CONTEXT_ARGS=(
+        -e CODEBOX_WORKSPACE="$CONTAINER_WORKDIR"
+        -e CODEBOX_NETWORK="$PROJECT_NETWORK_VALUE"
+        -e CODEBOX_EXCHANGE="$([ "$USE_EXCHANGE" = true ] && echo 1 || true)"
+        -e CODEBOX_EXCLUDES="$EXCLUDES_VALUE"
+        -e CODEBOX_DOCKER="$([ "$ENABLE_DOCKER" = true ] && echo 1 || true)"
+        -e CODEBOX_DOCKER_PERSISTENT="$([ "$ENABLE_DOCKER" = true ] && [ -n "$DOCKER_DATA_VOLUME" ] && echo 1 || true)"
+        -e CODEBOX_OPENCODE_CONFIG="$([ -n "$HOST_OPENCODE_CONFIG_DIR" ] && echo host || echo ephemeral)"
+    )
+
     echo "---------------------------------------------------------------"
     echo ""
     local CONFIG_MOUNT_ARGS=()
@@ -1689,6 +1704,7 @@ main() {
         "${NETWORK_ARGS[@]}"
         --env-file "$OPENCODE_DOCKER_DIR/.env"
         "${EXPOSE_ARGS[@]}"
+        "${CONTEXT_ARGS[@]}"
         -e CODEBOX_NAME="${CODEBOX_NAME}"
         -e TZ="$TZ_VALUE"
         -e BASH_ENV="/home/${USERNAME}/.bashrc"
@@ -1732,20 +1748,13 @@ main() {
         fi
     fi
 
-    # Select the container entrypoint
-    # Priority: bash mode > Claude Code > default entrypoint (OpenCode/agy)
-    # With Docker-in-Docker everything goes through entrypoint.sh, which starts
-    # the daemon first.
-    if [ "$ENABLE_DOCKER" = "true" ]; then
-        if [ "$BASH_MODE" = true ]; then
-            OPENCODE_ARGS=(/bin/bash "${OPENCODE_ARGS[@]}")
-        elif [ "$LAUNCHER" = "claude" ]; then
-            DOCKER_ARGS+=(-e CODEBOX_MODE=claude)
-        fi
-    elif [ "$BASH_MODE" = true ]; then
-        DOCKER_ARGS+=(--entrypoint /bin/bash)
+    # Select what entrypoint.sh runs. Every mode goes through it: it starts the
+    # Docker daemon (if enabled) and writes the agent's environment context.
+    # Priority: bash mode > Claude Code > default (OpenCode/agy)
+    if [ "$BASH_MODE" = true ]; then
+        OPENCODE_ARGS=(/bin/bash "${OPENCODE_ARGS[@]}")
     elif [ "$LAUNCHER" = "claude" ]; then
-        DOCKER_ARGS+=(--entrypoint "/home/${USERNAME}/.local/bin/claude")
+        DOCKER_ARGS+=(-e CODEBOX_MODE=claude)
     fi
 
     if [ "$USE_STANDALONE" = true ]; then
