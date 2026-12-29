@@ -52,6 +52,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ripgrep \
     less \
     jq \
+    python3 \
     tzdata \
     wl-clipboard \
     libxcb1 \
@@ -292,6 +293,13 @@ RUN if [ "${ENABLE_DOCKER}" = "true" ]; then \
     fi
 
 # ========================================
+# Copy the exchange service (file sharing between codebox instances on a
+# network). Root-owned and read-only for the user, so agents cannot alter it.
+# ========================================
+COPY --chown=root:root exchange.py /usr/local/lib/codebox/exchange.py
+RUN chmod 0755 /usr/local/lib/codebox && chmod 0644 /usr/local/lib/codebox/exchange.py
+
+# ========================================
 # Switch to non-root user
 # ========================================
 USER ${USERNAME}
@@ -326,6 +334,12 @@ ENV PATH="/home/${USERNAME}/.local/bin:${PATH}"
 # ========================================
 COPY --chown=${UID}:${GID} codebox-send /home/${USERNAME}/.local/bin/codebox-send
 RUN chmod +x /home/${USERNAME}/.local/bin/codebox-send
+
+# ========================================
+# Copy the exchange clients (share files with codebox instances on the network)
+# ========================================
+COPY --chown=${UID}:${GID} codebox-put codebox-get codebox-ls /home/${USERNAME}/.local/bin/
+RUN chmod +x /home/${USERNAME}/.local/bin/codebox-put /home/${USERNAME}/.local/bin/codebox-get /home/${USERNAME}/.local/bin/codebox-ls
 
 # TODO:
 # in .env have option for custom gitconfig, gitignore, bash_aliases paths
@@ -379,10 +393,11 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
   CMD opencode --version || exit 1
 
 # ========================================
-# Revision of the scripts baked into the image (entrypoint.sh, codebox-send).
-# codebox.sh rebuilds the image when this differs from its CODEBOX_IMAGE_REV.
+# Revision of the scripts baked into the image (entrypoint.sh, codebox-send,
+# exchange.py and its clients). codebox.sh rebuilds the image when this differs
+# from its CODEBOX_IMAGE_REV.
 # ========================================
-ENV CODEBOX_IMAGE_REV=4
+ENV CODEBOX_IMAGE_REV=5
 
 # ========================================
 # Set OpenCode as the entrypoint

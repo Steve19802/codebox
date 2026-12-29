@@ -41,6 +41,15 @@ if [ -n "${OPENCODE_SERVER_PASSWORD:-}" ]; then
     ) || echo "⚠️  Warning: could not store the server password for codebox-send" >&2
 fi
 
+# Same for the exchange token used by codebox-put/-get/-ls
+if [ -n "${CODEBOX_EXCHANGE_TOKEN:-}" ]; then
+    (
+        umask 077
+        mkdir -p "$HOME/.codebox"
+        printf '%s' "$CODEBOX_EXCHANGE_TOKEN" > "$HOME/.codebox/exchange-token"
+    ) || echo "⚠️  Warning: could not store the exchange token for codebox-put/-get/-ls" >&2
+fi
+
 # Check if the first argument is bash (for bash mode)
 if [ "$1" = "bash" ] || [ "$1" = "/bin/bash" ]; then
     exec "$@"

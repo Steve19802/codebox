@@ -53,7 +53,320 @@ read_env_value() {
 
 # Revision of the scripts baked into the image (must match the Dockerfile's
 # CODEBOX_IMAGE_REV); a mismatch triggers a rebuild so changes are picked up.
-CODEBOX_IMAGE_REV=4
+CODEBOX_IMAGE_REV=5
+
+# Lowercase a name and reduce it to a network alias: [a-z0-9-], no leading,
+# trailing or repeated dashes, at most 63 characters.
+sanitize_alias() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' \
+        | sed -E 's/-+/-/g; s/^-+//' | cut -c1-63 | sed -E 's/-+$//'
+}
+
+# Print the full IDs of agent containers (running or created) on network $1
+list_agent_ids() {
+    docker ps -a -q --no-trunc \
+        --filter label=codebox.role=agent --filter "label=codebox.network=$1" \
+        --filter status=running --filter status=created 2>/dev/null || true
+}
+
+# Print the aliases of agent containers (running or created) on network $1
+list_agent_aliases() {
+    docker ps -a \
+        --filter label=codebox.role=agent --filter "label=codebox.network=$1" \
+        --filter status=running --filter status=created \
+        --format '{{.Label "codebox.alias"}}' 2>/dev/null || true
+}
+
+# Print the first free alias on network $1 for base alias $2: the base, then
+# base-2, base-3, ... An alias is taken when an agent on the network uses it,
+# a container named codebox-<alias> exists, or (with a tokens directory in $3)
+# a token file for it exists.
+resolve_free_alias() {
+    local net="$1" base="$2" tokens_dir="${3:-}" n=1 candidate suffix taken
+    taken=$(list_agent_aliases "$net")
+    while [ "$n" -le 999 ]; do
+        candidate="$base"
+        if [ "$n" -gt 1 ]; then
+            suffix="-$n"
+            candidate="${base:0:$((63 - ${#suffix}))}"
+            candidate="${candidate%-}$suffix"
+        fi
+        if ! grep -qxF "$candidate" <<< "$taken" \
+            && { [ -z "$tokens_dir" ] || [ ! -e "$tokens_dir/$candidate" ]; } \
+            && ! docker container inspect "codebox-$candidate" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+        n=$((n + 1))
+    done
+    exit_error "🛑 Error: could not find a free network alias for '$base' on '$net'; pass one with --alias NAME"
+}
+
+# Remove token files whose alias has no agent container on network $1. Files
+# younger than a minute are kept: a concurrent launch writes its token just
+# before creating its container.
+cleanup_stale_tokens() {
+    local net="$1" tokens_dir="$2" live file
+    live=$(list_agent_aliases "$net")
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        grep -qxF "$(basename "$file")" <<< "$live" || rm -f "$file"
+    done < <(find "$tokens_dir" -maxdepth 1 -type f -mmin +1 2>/dev/null || true)
+}
+
+# Write token $2 to file $1 (mode 600); fails if the file already exists
+write_exchange_token() {
+    ( umask 077 && set -C && printf '%s' "$2" > "$1" ) 2>/dev/null && chmod 600 "$1"
+}
+
+# Remove container $1 and wait until its name is free again
+_remove_container_wait() {
+    local _
+    docker rm -f "$1" >/dev/null 2>&1 || true
+    for _ in $(seq 1 50); do
+        docker container inspect "$1" >/dev/null 2>&1 || return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+# Settings of the exchange started by ensure_exchange (set by main)
+EXCHANGE_IMAGE=""
+EXCHANGE_PORT_VALUE=""
+EXCHANGE_RETENTION_VALUE=""
+EXCHANGE_MAX_FILE_SIZE_VALUE=""
+EXCHANGE_HOST_DIR=""
+
+# Make sure the exchange container for network $1 runs and answers /health.
+# A running exchange built from another image revision is replaced when no
+# agent other than container $2 is on the network. Returns non-zero (after a
+# warning) when the exchange cannot be used.
+ensure_exchange() {
+    local net="$1" self_id="${2:-}"
+    local name="codebox-exchange-$net" info state="" rev others _
+    info=$(docker container inspect --format '{{.State.Status}}|{{index .Config.Labels "codebox.image_rev"}}' "$name" 2>/dev/null || true)
+    if [ -n "$info" ]; then
+        state="${info%%|*}"
+        rev="${info#*|}"
+        if [ "$state" != "running" ]; then
+            _remove_container_wait "$name" || true
+            state=""
+        elif [ "$rev" != "$CODEBOX_IMAGE_REV" ]; then
+            others=$(list_agent_ids "$net" | grep -vxF "${self_id:-<none>}" || true)
+            if [ -z "$others" ]; then
+                echo "🔄 Restarting exchange '$name' (image rev ${rev:-none} → $CODEBOX_IMAGE_REV)"
+                docker stop "$name" >/dev/null 2>&1 || true
+                _remove_container_wait "$name" || true
+                state=""
+            else
+                echo "⚠️  Warning: exchange '$name' runs image rev ${rev:-none} (current: $CODEBOX_IMAGE_REV) and is still"
+                echo "    used by other instances; reusing it. It is replaced once they have all exited."
+            fi
+        fi
+    fi
+
+    if [ -z "$state" ]; then
+        if ! EXCHANGE_PORT="$EXCHANGE_PORT_VALUE" \
+            EXCHANGE_RETENTION="$EXCHANGE_RETENTION_VALUE" \
+            EXCHANGE_MAX_FILE_SIZE="$EXCHANGE_MAX_FILE_SIZE_VALUE" \
+            docker run -d --rm \
+                --name "$name" \
+                --network "$net" \
+                --network-alias codebox-exchange \
+                --label codebox.role=exchange \
+                --label "codebox.network=$net" \
+                --label "codebox.image_rev=$CODEBOX_IMAGE_REV" \
+                --user "$(id -u):$(id -g)" \
+                --cap-drop ALL \
+                --security-opt no-new-privileges \
+                --read-only \
+                --tmpfs /tmp \
+                -v "$EXCHANGE_HOST_DIR/data:/data" \
+                -v "$EXCHANGE_HOST_DIR/tokens:/tokens:ro" \
+                -v "$EXCHANGE_HOST_DIR/audit:/audit" \
+                -e EXCHANGE_PORT \
+                -e EXCHANGE_RETENTION \
+                -e EXCHANGE_MAX_FILE_SIZE \
+                --entrypoint python3 \
+                "$EXCHANGE_IMAGE" /usr/local/lib/codebox/exchange.py >/dev/null; then
+            # A concurrent launch may have started it first
+            if [ "$(docker container inspect --format '{{.State.Status}}' "$name" 2>/dev/null || true)" != "running" ]; then
+                echo "⚠️  Warning: could not start the exchange '$name'; continuing without file sharing"
+                return 1
+            fi
+        fi
+    fi
+
+    for _ in $(seq 1 30); do
+        if docker exec "$name" python3 -c "import urllib.request,sys; urllib.request.urlopen('http://127.0.0.1:${EXCHANGE_PORT_VALUE}/health', timeout=1)" >/dev/null 2>&1; then
+            return 0
+        fi
+        [ "$(docker container inspect --format '{{.State.Status}}' "$name" 2>/dev/null || true)" = "running" ] || break
+        sleep 0.5
+    done
+    echo "⚠️  Warning: the exchange '$name' is not healthy; continuing without file sharing. Last log lines:"
+    docker logs --tail 20 "$name" 2>&1 || true
+    return 1
+}
+
+# State for exchange_exit_cleanup (set by main once the token is written)
+CLEANUP_NETWORK=""
+CLEANUP_TOKEN_FILE=""
+CLEANUP_CONTAINER_ID=""
+
+# EXIT trap: remove this instance's token and a container that was created but
+# never started; stop the exchange when no agent remains on the network, and
+# start it again if one appeared meanwhile.
+exchange_exit_cleanup() {
+    trap - ERR
+    set +e
+    [ -n "$CLEANUP_TOKEN_FILE" ] && rm -f "$CLEANUP_TOKEN_FILE"
+    if [ -n "$CLEANUP_CONTAINER_ID" ] \
+        && [ "$(docker container inspect --format '{{.State.Status}}' "$CLEANUP_CONTAINER_ID" 2>/dev/null)" = "created" ]; then
+        docker rm -f "$CLEANUP_CONTAINER_ID" >/dev/null 2>&1
+    fi
+    [ -n "$CLEANUP_NETWORK" ] || return 0
+    local name="codebox-exchange-$CLEANUP_NETWORK"
+    if [ -z "$(list_agent_ids "$CLEANUP_NETWORK")" ] \
+        && docker container inspect "$name" >/dev/null 2>&1; then
+        docker stop "$name" >/dev/null 2>&1
+        if [ -n "$(list_agent_ids "$CLEANUP_NETWORK")" ]; then
+            _remove_container_wait "$name"
+            ensure_exchange "$CLEANUP_NETWORK" >/dev/null 2>&1
+        fi
+    fi
+    return 0
+}
+
+# Print the audit files to read: the one of network $1, or all of them
+_exchange_audit_files() {
+    local root="$1" net="$2" file
+    if [ -n "$net" ]; then
+        [ -f "$root/$net/audit/audit.jsonl" ] && printf '%s\n' "$root/$net/audit/audit.jsonl"
+        return 0
+    fi
+    for file in "$root"/*/audit/audit.jsonl; do
+        [ -f "$file" ] && printf '%s\n' "$file"
+    done
+    return 0
+}
+
+# Escape a string for use in a grep -E pattern
+_ere_escape() {
+    printf '%s' "$1" | sed -e 's/[][\.*^$?+(){}|/]/\\&/g'
+}
+
+# codebox exchange status|stop [NET]|audit [...]
+exchange_command() {
+    local root="$HOME/.local/share/codebox/exchange"
+    local sub="${1:-}"
+    [ $# -gt 0 ] && shift
+    case "$sub" in
+        status)
+            local exchanges agents nets net line
+            exchanges=$(docker ps -a --filter label=codebox.role=exchange \
+                --format '{{.Label "codebox.network"}}\t{{.Names}}\t{{.Status}}\t{{.Label "codebox.image_rev"}}' 2>/dev/null || true)
+            agents=$(docker ps -a --filter label=codebox.role=agent \
+                --filter status=running --filter status=created \
+                --format '{{.Label "codebox.network"}}\t{{.Label "codebox.alias"}}\t{{.Names}}\t{{.Status}}' 2>/dev/null || true)
+            nets=$( { cut -f1 <<< "$exchanges"; cut -f1 <<< "$agents"; } | grep -v '^$' | sort -u || true)
+            if [ -z "$nets" ]; then
+                echo "No exchange or codebox instance on any network."
+                return 0
+            fi
+            while IFS= read -r net; do
+                echo "Network: $net"
+                line=$(awk -F'\t' -v n="$net" '$1==n' <<< "$exchanges" | head -n1)
+                if [ -n "$line" ]; then
+                    echo "  Exchange: $(cut -f2 <<< "$line") ($(cut -f3 <<< "$line"), image rev $(cut -f4 <<< "$line"))"
+                else
+                    echo "  Exchange: not running"
+                fi
+                echo "  Data:     $root/$net"
+                line=$(awk -F'\t' -v n="$net" '$1==n { printf "    %-24s %-28s %s\n", $2, $3, $4 }' <<< "$agents")
+                if [ -n "$line" ]; then
+                    echo "  Instances (alias, container, status):"
+                    printf '%s\n' "$line"
+                else
+                    echo "  Instances: none"
+                fi
+            done <<< "$nets"
+            ;;
+        stop)
+            local names name net
+            if [ $# -gt 0 ]; then
+                names="codebox-exchange-$1"
+                docker container inspect "$names" >/dev/null 2>&1 \
+                    || exit_error "🛑 Error: no exchange is running for network '$1'"
+            else
+                names=$(docker ps -a --filter label=codebox.role=exchange --format '{{.Names}}' 2>/dev/null || true)
+            fi
+            if [ -z "$names" ]; then
+                echo "No exchange is running."
+                return 0
+            fi
+            while IFS= read -r name; do
+                net="${name#codebox-exchange-}"
+                if [ -n "$(list_agent_ids "$net")" ]; then
+                    echo "⚠️  Warning: instances on '$net' are still running; they lose file sharing until the next codebox launch there"
+                fi
+                docker stop "$name" >/dev/null 2>&1 || docker rm -f "$name" >/dev/null 2>&1 || true
+                echo "🛑 Stopped $name"
+            done <<< "$names"
+            ;;
+        audit)
+            local net="" alias="" name="" json=false files
+            while [ $# -gt 0 ]; do
+                case "$1" in
+                    --net) [ $# -ge 2 ] || exit_error "🛑 Error: --net requires a network name"; net="$2"; shift 2 ;;
+                    --alias) [ $# -ge 2 ] || exit_error "🛑 Error: --alias requires an alias"; alias="$2"; shift 2 ;;
+                    --name) [ $# -ge 2 ] || exit_error "🛑 Error: --name requires a text"; name="$2"; shift 2 ;;
+                    --json) json=true; shift ;;
+                    *) exit_error "🛑 Error: unknown option for 'codebox exchange audit': $1" ;;
+                esac
+            done
+            files=$(_exchange_audit_files "$root" "$net")
+            if [ -z "$files" ]; then
+                echo "No audit log found${net:+ for network '$net'} under $root"
+                return 0
+            fi
+            if command -v jq >/dev/null 2>&1; then
+                local filter='select(($alias == "" or .alias == $alias) and ($name == "" or ((.name // "") | contains($name))))'
+                local file
+                if [ "$json" = true ]; then
+                    while IFS= read -r file; do
+                        jq -c --arg alias "$alias" --arg name "$name" "$filter" "$file"
+                    done <<< "$files"
+                else
+                    {
+                        printf 'NETWORK\tTIME\tALIAS\tACTION\tSTATUS\tNAME\tVERSION\tSIZE\tREMOTE\n'
+                        while IFS= read -r file; do
+                            jq -r --arg alias "$alias" --arg name "$name" \
+                                --arg net "$(basename "$(dirname "$(dirname "$file")")")" \
+                                "$filter"' | [$net, .time, (.alias // "-"), .action, ((.status // "-") | tostring), (.name // "-"), ((.version // "-") | tostring), ((.size // "-") | tostring), (.remote // "-")] | @tsv' "$file"
+                        done <<< "$files"
+                    } | if command -v column >/dev/null 2>&1; then column -t -s $'\t'; else cat; fi
+                fi
+            else
+                local alias_re="" name_re="" file
+                [ -n "$alias" ] && alias_re="\"alias\": ?\"$(_ere_escape "$alias")\""
+                [ -n "$name" ] && name_re="\"name\": ?\"[^\"]*$(_ere_escape "$name")"
+                while IFS= read -r file; do
+                    grep -E -- "${alias_re:-.}" "$file" | grep -E -- "${name_re:-.}" || true
+                done <<< "$files"
+            fi
+            ;;
+        ""|-h|--help|help)
+            echo "Usage: codebox exchange status                 Show exchanges and instance aliases per network"
+            echo "       codebox exchange stop [NET]             Stop all exchanges, or the one of network NET"
+            echo "       codebox exchange audit [--net NET] [--alias A] [--name TEXT] [--json]"
+            echo "                                               Show the audit log (all networks by default)"
+            ;;
+        *)
+            exit_error "🛑 Error: unknown exchange command '$sub' (expected status, stop or audit)"
+            ;;
+    esac
+}
 
 # Fill the caller's DISPLAY_ARGS array with docker run arguments that forward
 # the host display session (used for clipboard access inside the container).
@@ -310,6 +623,8 @@ resolve_oc_state_instance_dir() {
 
 # OpenCode Docker script - run from any directory
 # Usage: codebox [options] [tool-arguments]
+#        codebox exchange status|stop [NET]|audit [--net NET] [--alias A] [--name TEXT] [--json]
+#                           Manage the file exchange of PROJECT_NETWORK instances
 # Options:
 #   -n, --name NAME    Use NAME as the container root directory (temporary override)
 #   -u, --update       Rebuild docker and update OpenCode before starting container
@@ -323,7 +638,7 @@ resolve_oc_state_instance_dir() {
 #       --standalone   Start OpenCode v2 with --standalone (overrides OPENCODE_V2_STANDALONE)
 #       --no-standalone  Start OpenCode v2 without --standalone (overrides OPENCODE_V2_STANDALONE)
 #   -e, --expose       Let other codebox instances on PROJECT_NETWORK send prompts to this one (v2)
-#       --alias NAME   Network name of an exposed instance (default: workspace folder name)
+#       --alias NAME   Name of this instance on PROJECT_NETWORK (default: workspace folder name)
 #       --exclude PATH Hide a workspace file or folder from the container (repeatable;
 #                      also read from <workspace>/.codeboxignore)
 #   -f, --force        Continue even in protected directories
@@ -338,6 +653,13 @@ resolve_oc_state_instance_dir() {
 #   With v2, OPENCODE_V2_STANDALONE=true (default: false) starts OpenCode with
 #   --standalone; override per session with --standalone / --no-standalone.
 main() {
+    if [ "${1:-}" = "exchange" ]; then
+        shift
+        command -v docker >/dev/null 2>&1 || exit_error "🛑 Error: Docker is not installed or not on PATH."
+        exchange_command "$@"
+        exit 0
+    fi
+
     # Parse command line arguments first
     local CLI_CODEBOX_NAME=""
     local OPENCODE_ARGS=()
@@ -452,6 +774,7 @@ main() {
         echo "📦 codebox - OpenCode Docker Launcher"
         echo "---------------------------------------------------------------"
         echo "Usage: codebox [options] [tool-arguments]"
+        echo "       codebox exchange status|stop [NET]|audit [--net NET] [--alias A] [--name TEXT] [--json]"
         echo "Options:"
         echo "  -n, --name NAME    Use NAME as the container root directory (temporary override)"
         echo "  -u, --update       Rebuild docker and update OpenCode before starting container"
@@ -465,7 +788,7 @@ main() {
         echo "      --standalone   Start OpenCode v2 with --standalone (overrides OPENCODE_V2_STANDALONE)"
         echo "      --no-standalone  Start OpenCode v2 without --standalone (overrides OPENCODE_V2_STANDALONE)"
         echo "  -e, --expose       Let other codebox instances on PROJECT_NETWORK send prompts to this one (v2)"
-        echo "      --alias NAME   Network name of an exposed instance (default: workspace folder name)"
+        echo "      --alias NAME   Name of this instance on PROJECT_NETWORK (default: workspace folder name)"
         echo "      --exclude PATH Hide a workspace file or folder from the container (repeatable;"
         echo "                     also read from <workspace>/.codeboxignore)"
         echo "  -f, --force        Continue even in protected directories"
@@ -476,6 +799,8 @@ main() {
         echo "v2 start (set OPENCODE_V2_STANDALONE in .env): false (default) or true"
         echo "Runtime  (set CODEBOX_RUNTIME in .env): default runc, or sysbox-runc"
         echo "Docker   (set ENABLE_DOCKER in .env): isolated Docker inside codebox (runs under sysbox-runc)"
+        echo "Exchange (set EXCHANGE_ENABLED in .env): file sharing on PROJECT_NETWORK, true (default) or false"
+        echo "         manage it with: codebox exchange status|stop [NET]|audit"
         echo "---------------------------------------------------------------"
     fi
 
@@ -794,9 +1119,6 @@ main() {
     local EXPOSE_CONTAINER_NAME=""
     local EXPOSE_PORT=""
     local EXPOSE_PASSWORD_FROM_SHELL=false
-    if [ -n "$CLI_ALIAS" ] && [ "$EXPOSE_MODE" != true ]; then
-        exit_error "🛑 Error: --alias only applies together with --expose"
-    fi
     if [ "$EXPOSE_MODE" = true ]; then
         if [ "$OPENCODE_CHANNEL" != "v2" ] || [ "$BASH_MODE" = true ] || [ "$LAUNCHER" != "opencode" ]; then
             exit_error "🛑 Error: --expose requires OpenCode v2 (OPENCODE_CHANNEL=v2) launched as OpenCode (not --bash/--claude/--agy)"
@@ -820,8 +1142,7 @@ main() {
         if ! [[ "$EXPOSE_PORT" =~ ^[0-9]+$ ]] || [ "$EXPOSE_PORT" -lt 1 ] || [ "$EXPOSE_PORT" -gt 65535 ]; then
             exit_error "🛑 Error: CODEBOX_EXPOSE_PORT must be a port number (got: $EXPOSE_PORT)"
         fi
-        EXPOSE_ALIAS="${CLI_ALIAS:-$WORKSPACE_NAME}"
-        EXPOSE_ALIAS=$(printf '%s' "$EXPOSE_ALIAS" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | sed -E 's/-+/-/g; s/^-+//; s/-+$//')
+        EXPOSE_ALIAS=$(sanitize_alias "${CLI_ALIAS:-$WORKSPACE_NAME}")
         if [ -z "$EXPOSE_ALIAS" ]; then
             exit_error "🛑 Error: could not derive a network alias; pass one with --alias NAME"
         fi
@@ -830,8 +1151,59 @@ main() {
             exit_error "🛑 Error: a container named '$EXPOSE_CONTAINER_NAME' already exists (alias '$EXPOSE_ALIAS' is taken).
    Pick another one with --alias NAME"
         fi
+        if grep -qxF "$EXPOSE_ALIAS" <<< "$(list_agent_aliases "$PROJECT_NETWORK_VALUE")"; then
+            exit_error "🛑 Error: another codebox instance on '$PROJECT_NETWORK_VALUE' already uses the alias '$EXPOSE_ALIAS'.
+   Pick another one with --alias NAME"
+        fi
         # The exposed server replaces both the background service and --standalone
         USE_STANDALONE=false
+    fi
+
+    # Every instance on PROJECT_NETWORK has an alias (resolved before launch)
+    if [ -n "$CLI_ALIAS" ] && [ -z "$PROJECT_NETWORK_VALUE" ]; then
+        exit_error "🛑 Error: --alias names an instance on a Docker network; set PROJECT_NETWORK (shell or .env)"
+    fi
+    local ALIAS_BASE=""
+    if [ -n "$PROJECT_NETWORK_VALUE" ] && [ "$EXPOSE_MODE" != true ]; then
+        ALIAS_BASE=$(sanitize_alias "${CLI_ALIAS:-$WORKSPACE_NAME}")
+        if [ -z "$ALIAS_BASE" ]; then
+            exit_error "🛑 Error: could not derive a network alias; pass one with --alias NAME"
+        fi
+    fi
+
+    # File exchange between instances on PROJECT_NETWORK. EXCHANGE_ENABLED
+    # priority: 1. shell environment, 2. .env, 3. true. Not used when only
+    # printing the tool help.
+    local USE_EXCHANGE=false
+    if [ -n "$PROJECT_NETWORK_VALUE" ]; then
+        local EXCHANGE_ENABLED_VALUE="${EXCHANGE_ENABLED:-}"
+        if [ -z "$EXCHANGE_ENABLED_VALUE" ]; then
+            EXCHANGE_ENABLED_VALUE=$(read_env_value EXCHANGE_ENABLED)
+        fi
+        EXCHANGE_ENABLED_VALUE="${EXCHANGE_ENABLED_VALUE:-true}"
+        if [ "$EXCHANGE_ENABLED_VALUE" != "true" ] && [ "$EXCHANGE_ENABLED_VALUE" != "false" ]; then
+            exit_error "🛑 Error: EXCHANGE_ENABLED must be 'true' or 'false' (got: $EXCHANGE_ENABLED_VALUE)"
+        fi
+        if [ "$EXCHANGE_ENABLED_VALUE" = "true" ] && [ "$HELP_REQUESTED" != true ]; then
+            USE_EXCHANGE=true
+        fi
+    fi
+    if [ "$USE_EXCHANGE" = true ]; then
+        EXCHANGE_PORT_VALUE=$(read_env_value EXCHANGE_PORT)
+        EXCHANGE_PORT_VALUE="${EXCHANGE_PORT_VALUE:-4097}"
+        if ! [[ "$EXCHANGE_PORT_VALUE" =~ ^[0-9]+$ ]] || [ "$EXCHANGE_PORT_VALUE" -lt 1 ] || [ "$EXCHANGE_PORT_VALUE" -gt 65535 ]; then
+            exit_error "🛑 Error: EXCHANGE_PORT must be a port number (got: $EXCHANGE_PORT_VALUE)"
+        fi
+        EXCHANGE_RETENTION_VALUE=$(read_env_value EXCHANGE_RETENTION)
+        if [ -n "$EXCHANGE_RETENTION_VALUE" ] && ! [[ "$EXCHANGE_RETENTION_VALUE" =~ ^[1-9][0-9]*[smhd]$ ]]; then
+            exit_error "🛑 Error: EXCHANGE_RETENTION must be empty or <number><s|m|h|d>, e.g. 30d (got: $EXCHANGE_RETENTION_VALUE)"
+        fi
+        EXCHANGE_MAX_FILE_SIZE_VALUE=$(read_env_value EXCHANGE_MAX_FILE_SIZE)
+        if [ -n "$EXCHANGE_MAX_FILE_SIZE_VALUE" ] && ! [[ "$EXCHANGE_MAX_FILE_SIZE_VALUE" =~ ^[1-9][0-9]*[KMGT]?$ ]]; then
+            exit_error "🛑 Error: EXCHANGE_MAX_FILE_SIZE must be empty or <number>[K|M|G|T], e.g. 500M (got: $EXCHANGE_MAX_FILE_SIZE_VALUE)"
+        fi
+        EXCHANGE_IMAGE="$IMAGE_NAME"
+        EXCHANGE_HOST_DIR="$HOME/.local/share/codebox/exchange/$PROJECT_NETWORK_VALUE"
     fi
 
     # Ensure host directory for Antigravity CLI (agy) data persists across sessions
@@ -1109,6 +1481,49 @@ main() {
     fi
     TZ_VALUE="${TZ_VALUE:-America/Edmonton}"
 
+    # Resolve this instance's alias on PROJECT_NETWORK and, with the exchange,
+    # write its token to tokens/<alias>, which the exchange reads to identify
+    # callers. The token reaches the container only through the environment.
+    local INSTANCE_ALIAS="" EXCHANGE_TOKEN="" TOKENS_DIR=""
+    if [ "$USE_EXCHANGE" = true ]; then
+        TOKENS_DIR="$EXCHANGE_HOST_DIR/tokens"
+        mkdir -p "$EXCHANGE_HOST_DIR/data" "$EXCHANGE_HOST_DIR/audit" "$TOKENS_DIR"
+        chmod 700 "$HOME/.local/share/codebox/exchange" "$EXCHANGE_HOST_DIR" \
+            "$EXCHANGE_HOST_DIR/data" "$EXCHANGE_HOST_DIR/audit" "$TOKENS_DIR"
+        cleanup_stale_tokens "$PROJECT_NETWORK_VALUE" "$TOKENS_DIR"
+        EXCHANGE_TOKEN=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+        if ! [[ "$EXCHANGE_TOKEN" =~ ^[0-9a-f]{64}$ ]]; then
+            exit_error "🛑 Error: could not generate an exchange token from /dev/urandom"
+        fi
+    fi
+    if [ -n "$PROJECT_NETWORK_VALUE" ]; then
+        while :; do
+            if [ "$EXPOSE_MODE" = true ]; then
+                INSTANCE_ALIAS="$EXPOSE_ALIAS"
+            else
+                INSTANCE_ALIAS=$(resolve_free_alias "$PROJECT_NETWORK_VALUE" "$ALIAS_BASE" "$TOKENS_DIR") || exit 1
+            fi
+            [ "$USE_EXCHANGE" = true ] || break
+            if write_exchange_token "$TOKENS_DIR/$INSTANCE_ALIAS" "$EXCHANGE_TOKEN"; then
+                CLEANUP_NETWORK="$PROJECT_NETWORK_VALUE"
+                CLEANUP_TOKEN_FILE="$TOKENS_DIR/$INSTANCE_ALIAS"
+                trap exchange_exit_cleanup EXIT
+                trap 'exit 129' HUP
+                trap 'exit 130' INT
+                trap 'exit 143' TERM
+                break
+            fi
+            if [ ! -e "$TOKENS_DIR/$INSTANCE_ALIAS" ]; then
+                exit_error "🛑 Error: could not write the exchange token to $TOKENS_DIR/$INSTANCE_ALIAS"
+            fi
+            # A concurrent launch claimed the alias; an exposed alias is fixed
+            if [ "$EXPOSE_MODE" = true ]; then
+                exit_error "🛑 Error: another codebox launch is using the alias '$INSTANCE_ALIAS' on '$PROJECT_NETWORK_VALUE'.
+   Wait a minute and retry, or pick another one with --alias NAME"
+            fi
+        done
+    fi
+
     # Run the selected launcher with current directory as workspace
     echo "---------------------------------------------------------------"
     if [ "$BASH_MODE" = true ]; then
@@ -1126,6 +1541,9 @@ main() {
     if [ "$EXPOSE_MODE" = true ]; then
         echo "   OpenCode v2 mode: exposed as '${EXPOSE_ALIAS}' on network '${PROJECT_NETWORK_VALUE}' (port ${EXPOSE_PORT})"
         echo "   From a peer:      codebox-send ${EXPOSE_ALIAS} \"<prompt>\""
+    fi
+    if [ "$USE_EXCHANGE" = true ]; then
+        echo "   Exchange: codebox-exchange (alias '${INSTANCE_ALIAS}' on '${PROJECT_NETWORK_VALUE}')"
     fi
     echo "   Container path: $CONTAINER_WORKDIR"
     echo "   (UID=$USER_UID, GID=$USER_GID, CODEBOX_NAME=$CODEBOX_NAME, TZ=$TZ_VALUE)"
@@ -1177,9 +1595,15 @@ main() {
         echo "   Docker: private daemon inside the container (isolated from the host)"
     fi
     
+    # Labels let codebox find the instances on a network (aliases, exchange use)
     local NETWORK_ARGS=()
     if [ -n "$PROJECT_NETWORK_VALUE" ]; then
-        NETWORK_ARGS=(--network "$PROJECT_NETWORK_VALUE")
+        NETWORK_ARGS=(
+            --network "$PROJECT_NETWORK_VALUE"
+            --label codebox.role=agent
+            --label "codebox.network=$PROJECT_NETWORK_VALUE"
+            --label "codebox.alias=$INSTANCE_ALIAS"
+        )
         echo "   Attaching CodeBox to network: $PROJECT_NETWORK_VALUE"
     fi
 
@@ -1188,10 +1612,11 @@ main() {
     # CODEBOX_SERVE_PORT switches entrypoint.sh to server mode. It is always
     # set explicitly (empty when not exposed) so a value in .env, which every
     # container receives, cannot expose an instance by accident.
-    # CODEBOX_INSTANCE names this instance in sessions it creates on peers.
+    # CODEBOX_INSTANCE names this instance in sessions it creates on peers
+    # (its alias on a network, otherwise the workspace folder name).
     local EXPOSE_ARGS=(
         -e CODEBOX_SERVE_PORT=
-        -e CODEBOX_INSTANCE="$WORKSPACE_NAME"
+        -e CODEBOX_INSTANCE="${INSTANCE_ALIAS:-$WORKSPACE_NAME}"
     )
     if [ "$EXPOSE_MODE" = true ]; then
         EXPOSE_ARGS=(
@@ -1327,9 +1752,28 @@ main() {
         OPENCODE_ARGS=(--standalone "${OPENCODE_ARGS[@]}")
     fi
 
-    # Run the container
-    docker run "${DOCKER_ARGS[@]}" "$IMAGE_NAME" "${OPENCODE_ARGS[@]}"
+    if [ "$USE_EXCHANGE" != true ]; then
+        # Run the container
+        docker run "${DOCKER_ARGS[@]}" "$IMAGE_NAME" "${OPENCODE_ARGS[@]}"
+        return
+    fi
 
+    # With the exchange: create the container first so it counts as an agent
+    # on the network, make sure the exchange runs, then start and attach. The
+    # token is passed by name so it never appears on a command line.
+    DOCKER_ARGS+=(
+        -e CODEBOX_EXCHANGE_TOKEN
+        -e EXCHANGE_PORT="$EXCHANGE_PORT_VALUE"
+    )
+    local CONTAINER_ID
+    CONTAINER_ID=$(CODEBOX_EXCHANGE_TOKEN="$EXCHANGE_TOKEN" docker create "${DOCKER_ARGS[@]}" "$IMAGE_NAME" "${OPENCODE_ARGS[@]}") \
+        || exit_error "🛑 Error: could not create the codebox container"
+    CLEANUP_CONTAINER_ID="$CONTAINER_ID"
+    ensure_exchange "$PROJECT_NETWORK_VALUE" "$CONTAINER_ID" || true
+
+    local CONTAINER_STATUS=0
+    docker start -ai "$CONTAINER_ID" || CONTAINER_STATUS=$?
+    exit "$CONTAINER_STATUS"
 }
 
 main "$@"

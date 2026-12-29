@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# List the files published on the codebox exchange shared by the instances on
+# this Docker network.
+set -Eeuo pipefail
+
+PROG=codebox-ls
+
+usage() {
+    cat <<'USAGE'
+Usage: codebox-ls [--json] [-a|--all] [PREFIX]
+
+List the files on the exchange, as ALIAS/NAME, with the latest version of
+each. PREFIX limits the list to full names starting with it (e.g. "builder/"
+or "builder/dist/").
+
+Options:
+  -a, --all    Show every version instead of only the latest one
+      --json   Print JSON ({"items": [...]}, sizes in bytes)
+  -h, --help   Show this help
+
+Download with: codebox-get ALIAS/NAME[@VERSION]
+USAGE
+}
+
+die() {
+    echo "${PROG}: $*" >&2
+    exit 1
+}
+
+# --- shared exchange client helpers (identical in codebox-put/get/ls) ---
+EXCHANGE_URL="http://${CODEBOX_EXCHANGE_HOST:-codebox-exchange}:${EXCHANGE_PORT:-4097}"
+UNREACHABLE="cannot reach the exchange at ${EXCHANGE_URL} (is this instance on a PROJECT_NETWORK with the exchange enabled?)"
+CURL_CFG=""
+TMP_FILES=()
+cleanup() { rm -f "${TMP_FILES[@]}"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# new_tmp VAR [MKTEMP_ARGS...] -> VAR = a temp file removed on exit
+new_tmp() {
+    local var="$1" f
+    shift
+    f=$(mktemp "$@")
+    TMP_FILES+=("$f")
+    printf -v "$var" '%s' "$f"
+}
+
+load_token() {
+    local token="${CODEBOX_EXCHANGE_TOKEN:-}" file="$HOME/.codebox/exchange-token"
+    if [ -z "$token" ] && [ -e "$file" ]; then
+        [ -r "$file" ] || die "cannot read ${file}"
+        token=$(tr -d '[:space:]' < "$file")
+    fi
+    [ -n "$token" ] || die "no exchange token (CODEBOX_EXCHANGE_TOKEN is unset and ${file} is missing); is the exchange enabled for this instance?"
+    new_tmp CURL_CFG
+    # Keep the token off the command line (visible in ps)
+    token="${token//\\/\\\\}"
+    printf 'header = "Authorization: Bearer %s"\n' "${token//\"/\\\"}" > "$CURL_CFG"
+}
+
+# Percent-encode each segment of a slash-separated path
+urlpath() {
+    jq -rn --arg s "$1" '$s | split("/") | map(@uri) | join("/")'
+}
+
+# request BODY_FILE CURL_ARGS... -> sets HTTP_CODE; dies when no HTTP reply arrives
+request() {
+    local out="$1" rc=0
+    shift
+    HTTP_CODE=$(curl -sS -K "$CURL_CFG" --connect-timeout 5 -H 'Expect:' \
+        -o "$out" -w '%{http_code}' "$@") || rc=$?
+    if [ -z "$HTTP_CODE" ] || [ "$HTTP_CODE" = 000 ]; then
+        case "$rc" in
+            6|7|28) die "$UNREACHABLE" ;;
+            *) die "no valid reply from the exchange at ${EXCHANGE_URL} (curl exit ${rc})" ;;
+        esac
+    fi
+    if [ "$rc" -ne 0 ] && [[ "$HTTP_CODE" == 2?? ]]; then
+        die "transfer with the exchange was interrupted (curl exit ${rc})"
+    fi
+}
+
+# http_fail CODE BODY_FILE -> dies with a friendly message
+http_fail() {
+    local code="$1" msg
+    msg=$(jq -r '.error // empty' "$2" 2>/dev/null) || msg=""
+    [ -n "$msg" ] || msg=$(head -c 300 "$2" | tr -d '\0')
+    case "$code" in
+        401) die "HTTP 401: ${msg:-unauthorized}; the exchange does not know this instance's token (restart the instance to get a new one)" ;;
+        403) die "HTTP 403: ${msg:-forbidden}; you can only publish under ${MY_ALIAS:-<your alias>}/" ;;
+        404) die "HTTP 404: ${msg:-not found}" ;;
+        413) die "HTTP 413: ${msg:-file too large}; the exchange limits the file size (EXCHANGE_MAX_FILE_SIZE)" ;;
+        *) die "HTTP ${code}: ${msg:-request failed}" ;;
+    esac
+}
+
+human_size() {
+    awk -v b="$1" 'BEGIN {
+        split("K M G T P", u, " ")
+        if (b < 1024) { printf "%dB\n", b; exit }
+        i = 0; v = b
+        while (v >= 1024 && i < 5) { v /= 1024; i++ }
+        if (v < 10) printf "%.1f%s\n", v, u[i]; else printf "%d%s\n", v + 0.5, u[i]
+    }'
+}
+# --- end of shared helpers ---
+
+JSON=false
+ALL=false
+ARGS=()
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --json) JSON=true; shift ;;
+        -a|--all) ALL=true; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; ARGS+=("$@"); break ;;
+        -?*) die "unknown option: $1 (see --help)" ;;
+        *) ARGS+=("$1"); shift ;;
+    esac
+done
+[ ${#ARGS[@]} -le 1 ] || { usage >&2; exit 1; }
+PREFIX="${ARGS[0]:-}"
+
+load_token
+new_tmp BODY
+URL="${EXCHANGE_URL}/list"
+[ -z "$PREFIX" ] || URL+="?prefix=$(jq -rn --arg s "$PREFIX" '$s | @uri')"
+request "$BODY" --max-time 60 "$URL"
+[[ "$HTTP_CODE" == 2?? ]] || http_fail "$HTTP_CODE" "$BODY"
+
+FILTER='(.items // []) | sort_by(.name, .version)'
+[ "$ALL" = true ] || FILTER+=' | group_by(.name) | map(max_by(.version))'
+ITEMS=$(jq -c "$FILTER" "$BODY" 2>/dev/null) || die "unexpected /list reply: $(head -c 300 "$BODY")"
+
+if [ "$JSON" = true ]; then
+    jq '{items: .}' <<< "$ITEMS"
+    exit 0
+fi
+if [ "$ITEMS" = "[]" ]; then
+    echo "no files on the exchange${PREFIX:+ matching '${PREFIX}'}" >&2
+    exit 0
+fi
+
+{
+    printf 'NAME\tVERSION\tSIZE\tSHA256\tTIME\n'
+    while IFS=$'\t' read -r name version size sha time; do
+        printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$version" "$(human_size "$size")" "$sha" "$time"
+    done < <(jq -r '.[] | [.name, .version, .size, (.sha256 // "")[0:12], .time] | @tsv' <<< "$ITEMS")
+} | awk -F'\t' '
+    { for (i = 1; i <= NF; i++) { cell[NR, i] = $i; if (length($i) > w[i]) w[i] = length($i) } n = NR }
+    END {
+        for (r = 1; r <= n; r++) {
+            line = ""
+            for (i = 1; i <= 5; i++) line = line sprintf(i < 5 ? "%-" w[i] "s  " : "%s", cell[r, i])
+            print line
+        }
+    }'

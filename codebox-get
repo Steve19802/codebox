@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Download a file published on the codebox exchange shared by the instances
+# on this Docker network, verifying its sha256.
+set -Eeuo pipefail
+
+PROG=codebox-get
+
+usage() {
+    cat <<'USAGE'
+Usage: codebox-get [--force] ALIAS/NAME[@VERSION] [DEST]
+
+Download NAME published by the instance ALIAS (latest version, or VERSION).
+DEST defaults to ./<basename of NAME>; when DEST is a directory the file is
+saved inside it. The content is checked against the sha256 recorded by the
+exchange before it replaces anything.
+
+Options:
+  -f, --force  Overwrite DEST if it already exists
+  -h, --help   Show this help
+
+List what is available with: codebox-ls
+USAGE
+}
+
+die() {
+    echo "${PROG}: $*" >&2
+    exit 1
+}
+
+# --- shared exchange client helpers (identical in codebox-put/get/ls) ---
+EXCHANGE_URL="http://${CODEBOX_EXCHANGE_HOST:-codebox-exchange}:${EXCHANGE_PORT:-4097}"
+UNREACHABLE="cannot reach the exchange at ${EXCHANGE_URL} (is this instance on a PROJECT_NETWORK with the exchange enabled?)"
+CURL_CFG=""
+TMP_FILES=()
+cleanup() { rm -f "${TMP_FILES[@]}"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# new_tmp VAR [MKTEMP_ARGS...] -> VAR = a temp file removed on exit
+new_tmp() {
+    local var="$1" f
+    shift
+    f=$(mktemp "$@")
+    TMP_FILES+=("$f")
+    printf -v "$var" '%s' "$f"
+}
+
+load_token() {
+    local token="${CODEBOX_EXCHANGE_TOKEN:-}" file="$HOME/.codebox/exchange-token"
+    if [ -z "$token" ] && [ -e "$file" ]; then
+        [ -r "$file" ] || die "cannot read ${file}"
+        token=$(tr -d '[:space:]' < "$file")
+    fi
+    [ -n "$token" ] || die "no exchange token (CODEBOX_EXCHANGE_TOKEN is unset and ${file} is missing); is the exchange enabled for this instance?"
+    new_tmp CURL_CFG
+    # Keep the token off the command line (visible in ps)
+    token="${token//\\/\\\\}"
+    printf 'header = "Authorization: Bearer %s"\n' "${token//\"/\\\"}" > "$CURL_CFG"
+}
+
+# Percent-encode each segment of a slash-separated path
+urlpath() {
+    jq -rn --arg s "$1" '$s | split("/") | map(@uri) | join("/")'
+}
+
+# request BODY_FILE CURL_ARGS... -> sets HTTP_CODE; dies when no HTTP reply arrives
+request() {
+    local out="$1" rc=0
+    shift
+    HTTP_CODE=$(curl -sS -K "$CURL_CFG" --connect-timeout 5 -H 'Expect:' \
+        -o "$out" -w '%{http_code}' "$@") || rc=$?
+    if [ -z "$HTTP_CODE" ] || [ "$HTTP_CODE" = 000 ]; then
+        case "$rc" in
+            6|7|28) die "$UNREACHABLE" ;;
+            *) die "no valid reply from the exchange at ${EXCHANGE_URL} (curl exit ${rc})" ;;
+        esac
+    fi
+    if [ "$rc" -ne 0 ] && [[ "$HTTP_CODE" == 2?? ]]; then
+        die "transfer with the exchange was interrupted (curl exit ${rc})"
+    fi
+}
+
+# http_fail CODE BODY_FILE -> dies with a friendly message
+http_fail() {
+    local code="$1" msg
+    msg=$(jq -r '.error // empty' "$2" 2>/dev/null) || msg=""
+    [ -n "$msg" ] || msg=$(head -c 300 "$2" | tr -d '\0')
+    case "$code" in
+        401) die "HTTP 401: ${msg:-unauthorized}; the exchange does not know this instance's token (restart the instance to get a new one)" ;;
+        403) die "HTTP 403: ${msg:-forbidden}; you can only publish under ${MY_ALIAS:-<your alias>}/" ;;
+        404) die "HTTP 404: ${msg:-not found}" ;;
+        413) die "HTTP 413: ${msg:-file too large}; the exchange limits the file size (EXCHANGE_MAX_FILE_SIZE)" ;;
+        *) die "HTTP ${code}: ${msg:-request failed}" ;;
+    esac
+}
+
+human_size() {
+    awk -v b="$1" 'BEGIN {
+        split("K M G T P", u, " ")
+        if (b < 1024) { printf "%dB\n", b; exit }
+        i = 0; v = b
+        while (v >= 1024 && i < 5) { v /= 1024; i++ }
+        if (v < 10) printf "%.1f%s\n", v, u[i]; else printf "%d%s\n", v + 0.5, u[i]
+    }'
+}
+# --- end of shared helpers ---
+
+header_value() {
+    tr -d '\r' < "$1" | awk -v want="$2" -F': *' 'tolower($1) == want { v = $2 } END { print v }'
+}
+
+FORCE=false
+ARGS=()
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -f|--force) FORCE=true; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; ARGS+=("$@"); break ;;
+        -?*) die "unknown option: $1 (see --help)" ;;
+        *) ARGS+=("$1"); shift ;;
+    esac
+done
+
+[ ${#ARGS[@]} -ge 1 ] && [ ${#ARGS[@]} -le 2 ] || { usage >&2; exit 1; }
+SPEC="${ARGS[0]}"
+VERSION=""
+# Names never contain '@', so the last one separates the version
+if [[ "$SPEC" == *@* ]]; then
+    VERSION="${SPEC##*@}"
+    SPEC="${SPEC%@*}"
+    [[ "$VERSION" =~ ^[1-9][0-9]*$ ]] || die "invalid version '@${VERSION}' (expected a positive integer, e.g. ${SPEC}@2)"
+fi
+[[ "$SPEC" == ?*/?* ]] || die "expected ALIAS/NAME[@VERSION], got '${ARGS[0]}'"
+SRC_ALIAS="${SPEC%%/*}"
+NAME="${SPEC#*/}"
+BASE=$(basename -- "$NAME")
+
+DEST="${ARGS[1]:-./${BASE}}"
+if [ -d "$DEST" ]; then
+    DEST="${DEST%/}/${BASE}"
+fi
+[ ! -d "$DEST" ] || die "${DEST} is a directory"
+if { [ -e "$DEST" ] || [ -L "$DEST" ]; } && [ "$FORCE" != true ]; then
+    die "${DEST} already exists (use --force to overwrite)"
+fi
+DEST_DIR=$(dirname -- "$DEST")
+[ -d "$DEST_DIR" ] || die "directory ${DEST_DIR} does not exist"
+[ -w "$DEST_DIR" ] || die "cannot write to ${DEST_DIR}"
+
+load_token
+new_tmp HEADERS
+# Same directory as DEST so the final mv is an atomic rename
+new_tmp PART -p "$DEST_DIR" ".${BASE}.codebox-get.XXXXXX"
+
+URL="${EXCHANGE_URL}/a/$(urlpath "$SRC_ALIAS")/$(urlpath "$NAME")"
+[ -z "$VERSION" ] || URL+="?v=${VERSION}"
+# No overall time limit: large files may take a while
+request "$PART" -D "$HEADERS" "$URL"
+[[ "$HTTP_CODE" == 2?? ]] || http_fail "$HTTP_CODE" "$PART"
+
+EXPECTED=$(header_value "$HEADERS" x-codebox-sha256)
+GOT_VERSION=$(header_value "$HEADERS" x-codebox-version)
+[ -n "$EXPECTED" ] || die "the exchange sent no X-Codebox-Sha256 header; download discarded"
+ACTUAL=$(sha256sum < "$PART")
+ACTUAL="${ACTUAL%% *}"
+[ "$ACTUAL" = "${EXPECTED,,}" ] \
+    || die "sha256 mismatch for ${SPEC} (expected ${EXPECTED}, got ${ACTUAL}); download discarded"
+
+# mktemp creates the file with mode 600; give it the usual permissions
+chmod "$(printf '%o' $((0666 & ~$(umask))))" "$PART"
+if { [ -e "$DEST" ] || [ -L "$DEST" ]; } && [ "$FORCE" != true ]; then
+    die "${DEST} appeared during the download (use --force to overwrite)"
+fi
+mv -f -- "$PART" "$DEST"
+SIZE=$(stat -c %s -- "$DEST")
+echo "saved ${SPEC} v${GOT_VERSION:-${VERSION:-?}} -> ${DEST} ($(human_size "$SIZE"), sha256 ${ACTUAL:0:12})"

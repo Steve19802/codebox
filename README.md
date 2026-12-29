@@ -612,6 +612,62 @@ set in the shell or in `.env`, and the network must exist.
 Do not set `hostname` in the shared `~/.config/opencode/service.json` to expose instances: that applies to every
 non-standalone instance on every network. Never set its `remote` key either; it opens a public tunnel.
 
+## Sharing Files Between Instances
+
+Instances on the same `PROJECT_NETWORK` can share files (build outputs, reports, datasets) through an
+**exchange**: a separate container that owns a persistent folder on the host. Agents never see that folder;
+they publish and fetch files over the network with three commands, and every action is written to an audit log
+that agents cannot change.
+
+```bash
+# Inside instance B (alias "projb"): publish a build output
+codebox-put dist/app.bin                 # → published projb/app.bin v1 (4.2M, sha256 3f2a…)
+codebox-put build/report.pdf reports/q4.pdf
+
+# Inside instance A: list and fetch
+codebox-ls                               # latest version of every file; -a for all versions
+codebox-get projb/app.bin                # → ./app.bin (sha256 verified)
+codebox-get projb/app.bin@1 vendor/      # a specific version, into a folder
+
+# On the host
+codebox exchange status                  # exchanges and instances per network
+codebox exchange audit --alias projb     # who published or fetched what, and when
+codebox exchange stop                    # stop exchanges (files are kept)
+```
+
+Combined with [`codebox-send`](#agent-to-agent-prompts---expose), one agent can ask another to build something
+and then fetch the result: `codebox-send projb "build the release and publish it with codebox-put"`, then
+`codebox-get projb/app.bin`.
+
+How it works:
+
+- **Lifecycle:** the exchange (`codebox-exchange-<network>`) starts with the first codebox instance on a network
+  and stops when the last one exits. Files persist in `~/.local/share/codebox/exchange/<network>/` between runs.
+  It runs from the codebox image as your user, with no capabilities, a read-only root filesystem and no
+  published port.
+- **Identity:** every instance on a network has an alias: `--alias NAME`, or the workspace folder name
+  (lowercased; `-2`, `-3`, … is appended when it is taken). Each launch gets a random token that only that
+  container and the exchange know, so the audit log records who did what, and an instance can only publish under
+  its own alias (`projb/…`). Every instance on the network can read every file.
+- **Versions:** publishing an existing name creates a new version; versions are never overwritten. Each one is
+  stored with its SHA-256, which `codebox-get` verifies before saving. Agents cannot delete files.
+- **Audit:** `~/.local/share/codebox/exchange/<network>/audit/audit.jsonl` gets one line per request (publish,
+  fetch, list, denied, expired), with time, alias, file, version, size and hash.
+
+Settings (`.env`):
+
+| Variable | Default | Description |
+|---|---|---|
+| `EXCHANGE_ENABLED` | `true` | Set to `false` to never start an exchange |
+| `EXCHANGE_PORT` | `4097` | Port inside the network (never published to the host) |
+| `EXCHANGE_RETENTION` | empty (forever) | Delete versions older than this, e.g. `30d`, `12h` |
+| `EXCHANGE_MAX_FILE_SIZE` | empty (no limit) | Largest accepted file, e.g. `500M`, `2G` |
+
+The exchange guarantees that sharing through it is audited and cannot be bypassed. It does not stop every
+other way data can move between instances: the OpenCode session database
+(`~/.local/share/opencode2`) is shared by all containers, `codebox-send` lets agents exchange text (visible in
+the session history), and agents with internet access can use outside services.
+
 ## Updating OpenCode
 
 To update to the latest version of the currently selected channel:
@@ -707,6 +763,10 @@ The setup automatically adapts to each system's UID/GID:
 
 - `Dockerfile` - Container definition with multi-arch support
 - `codebox.sh` - Main script for building and running the container
+- `entrypoint.sh` - Container entrypoint (server mode, Docker-in-Docker, secrets for the helper commands)
+- `codebox-send` - Send a prompt to an exposed instance ([agent-to-agent prompts](#agent-to-agent-prompts---expose))
+- `codebox-put`, `codebox-get`, `codebox-ls` - Share files through the exchange ([sharing files](#sharing-files-between-instances))
+- `exchange.py` - The exchange service
 - `.env.example` - Environment template
 - `.env` - Your config (git-ignored, create from .env.example)
 - `README.md` - This file
@@ -718,6 +778,7 @@ The setup automatically adapts to each system's UID/GID:
 - Optional [Sysbox runtime](#sysbox-runtime-and-docker-inside-codebox) for a private Docker daemon isolated from the host
 - `.env` file excluded from git
 - Workspace files and folders can be [hidden from the container](#hiding-workspace-paths)
+- Files are shared between instances only through an [audited exchange](#sharing-files-between-instances) that agents cannot bypass
 - No sensitive data in container
 
 ## Resources
