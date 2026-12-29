@@ -225,7 +225,7 @@ RUN ARCH="${TARGETARCH}" && \
       DOWNLOAD_URL="https://registry.npmjs.org/${PKG}/-/cli-${TARGET}-${VERSION}.tgz" && \
       echo "Downloading OpenCode v2 ${VERSION} from: ${DOWNLOAD_URL}" && \
       mkdir -p /tmp/opencode-install && \
-      curl -fsSL "${DOWNLOAD_URL}" -o /tmp/opencode.tar.gz && \
+      curl -fsSL --retry 10 --retry-delay 15 --retry-all-errors "${DOWNLOAD_URL}" -o /tmp/opencode.tar.gz && \
       tar -xzf /tmp/opencode.tar.gz -C /tmp/opencode-install && \
       install -m 0755 /tmp/opencode-install/package/bin/opencode /usr/local/bin/opencode && \
       rm -rf /tmp/opencode.tar.gz /tmp/opencode-install; \
