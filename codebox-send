@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Send a prompt to an exposed codebox instance (codebox --expose) on the same
+# Docker network and print the agent's reply.
+set -Eeuo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: codebox-send [options] PEER [PROMPT...]
+
+Send PROMPT to the codebox instance reachable as PEER (its --alias) and print
+the reply. The prompt is read from stdin when PROMPT is omitted. The session is
+created in the peer's workspace folder; nothing about it is needed here.
+
+Options:
+  -s, --session ID   Continue an existing session on the peer instead of creating one
+  -t, --title TEXT   Title for a new session (default: "From <this instance>")
+  -p, --port PORT    Peer server port (default: $CODEBOX_EXPOSE_PORT or 4096)
+      --timeout SEC  Seconds to wait for the reply (default: 600)
+      --no-wait      Send the prompt and return without waiting for the reply
+  -h, --help         Show this help
+
+The password is taken from OPENCODE_PASSWORD or OPENCODE_SERVER_PASSWORD, or
+else from the copy entrypoint.sh keeps (OpenCode hides it from agent shells).
+The session ID is printed to stderr so the conversation can be continued.
+EOF
+}
+
+die() {
+    echo "codebox-send: $*" >&2
+    exit 1
+}
+
+PEER=""
+SESSION_ID=""
+TITLE="From ${CODEBOX_INSTANCE:-$(hostname)}"
+PORT="${CODEBOX_EXPOSE_PORT:-4096}"
+TIMEOUT=600
+WAIT=true
+PROMPT_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -s|--session) [ $# -ge 2 ] || die "$1 requires a value"; SESSION_ID="$2"; shift 2 ;;
+        -t|--title) [ $# -ge 2 ] || die "$1 requires a value"; TITLE="$2"; shift 2 ;;
+        -p|--port) [ $# -ge 2 ] || die "$1 requires a value"; PORT="$2"; shift 2 ;;
+        --timeout) [ $# -ge 2 ] || die "$1 requires a value"; TIMEOUT="$2"; shift 2 ;;
+        --no-wait) WAIT=false; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; PROMPT_ARGS+=("$@"); break ;;
+        -*) die "unknown option: $1 (see --help)" ;;
+        *)
+            if [ -z "$PEER" ]; then PEER="$1"; else PROMPT_ARGS+=("$1"); fi
+            shift
+            ;;
+    esac
+done
+
+[ -n "$PEER" ] || { usage >&2; exit 1; }
+[[ "$TIMEOUT" =~ ^[0-9]+$ ]] || die "--timeout must be a number of seconds"
+
+PROMPT="${PROMPT_ARGS[*]}"
+if [ -z "$PROMPT" ]; then
+    [ -t 0 ] && die "no prompt given (pass it as arguments or on stdin)"
+    PROMPT=$(cat)
+fi
+[ -n "$PROMPT" ] || die "empty prompt"
+
+PASSWORD="${OPENCODE_PASSWORD:-${OPENCODE_SERVER_PASSWORD:-}}"
+# OpenCode strips the password from the environment of the shells it starts
+# for the agent. entrypoint.sh keeps a private copy; the container's main
+# process (PID 1) also has it when it runs as this user.
+PASSWORD_FILE="$HOME/.codebox/server-password"
+if [ -z "$PASSWORD" ] && [ -r "$PASSWORD_FILE" ]; then
+    PASSWORD=$(cat "$PASSWORD_FILE")
+fi
+if [ -z "$PASSWORD" ] && [ -r /proc/1/environ ]; then
+    PASSWORD=$(tr '\0' '\n' < /proc/1/environ 2>/dev/null \
+        | sed -n 's/^OPENCODE_SERVER_PASSWORD=//p' | head -n 1) || true
+fi
+[ -n "$PASSWORD" ] || die "set OPENCODE_SERVER_PASSWORD (in codebox's .env) or OPENCODE_PASSWORD"
+
+BASE_URL="http://${PEER}:${PORT}"
+CURL_CFG=$(mktemp)
+ERR_FILE=$(mktemp)
+trap 'rm -f "$CURL_CFG" "$ERR_FILE"' EXIT
+# Keep the password off the command line (visible in ps). curl's config
+# syntax treats backslash as an escape character inside quotes.
+ESCAPED_PASSWORD="${PASSWORD//\\/\\\\}"
+ESCAPED_PASSWORD="${ESCAPED_PASSWORD//\"/\\\"}"
+printf 'user = "opencode:%s"\n' "$ESCAPED_PASSWORD" > "$CURL_CFG"
+
+# api METHOD PATH [JSON_BODY] -> prints the response body, fails on HTTP errors
+api() {
+    local method="$1" path="$2" body="${3:-}" out code attempt
+    local args=(-sS -K "$CURL_CFG" -X "$method" -w '\n%{http_code}' --max-time 30)
+    if [ -n "$body" ]; then
+        args+=(-H 'Content-Type: application/json' --data-binary "$body")
+    fi
+    # A server that has just started answers 503 until it is ready
+    for attempt in $(seq 1 30); do
+        out=$(curl "${args[@]}" "${BASE_URL}${path}") \
+            || die "cannot reach ${BASE_URL} (is '${PEER}' running with codebox --expose on this network?)"
+        code="${out##*$'\n'}"
+        out="${out%$'\n'*}"
+        [ "$code" = 503 ] || break
+        sleep 1
+    done
+    case "$code" in
+        2??) printf '%s' "$out" ;;
+        401) die "authentication failed at ${BASE_URL} (password mismatch)" ;;
+        *) die "${method} ${path} failed with HTTP ${code}: ${out:0:300}" ;;
+    esac
+}
+
+if [ -z "$SESSION_ID" ]; then
+    SESSION_ID=$(api POST /api/session "$(jq -cn --arg t "$TITLE" '{title: $t}')" | jq -r '.data.id // empty')
+    [ -n "$SESSION_ID" ] || die "session creation returned no ID"
+fi
+echo "codebox-send: session ${SESSION_ID} on ${PEER}" >&2
+
+SENT=$(api POST "/api/session/${SESSION_ID}/prompt" "$(jq -cn --arg t "$PROMPT" '{text: $t}')")
+SENT_AT=$(jq -r '.data.time.created // 0' <<< "$SENT")
+
+[ "$WAIT" = true ] || exit 0
+
+# Messages are listed newest first. The run is finished when an "idle" entry
+# newer than our prompt appears; the reply is the newest assistant text.
+DEADLINE=$((SECONDS + TIMEOUT))
+FAILURES=0
+MAX_FAILURES=10
+while :; do
+    # Tolerate transient errors (network hiccup, peer restarting) while waiting
+    if MESSAGES=$(api GET "/api/session/${SESSION_ID}/message" 2> "$ERR_FILE"); then
+        FAILURES=0
+    else
+        FAILURES=$((FAILURES + 1))
+        if [ "$FAILURES" -ge "$MAX_FAILURES" ]; then
+            cat "$ERR_FILE" >&2
+            die "giving up after ${MAX_FAILURES} failed checks (session ${SESSION_ID} on ${PEER} may still be running)"
+        fi
+        [ "$SECONDS" -lt "$DEADLINE" ] || die "no reply after ${TIMEOUT}s (session ${SESSION_ID} on ${PEER})"
+        sleep 3
+        continue
+    fi
+    OUTCOME=$(jq -r --argjson t "$SENT_AT" \
+        '[.data[] | select(.type == "idle" and .time.created >= $t)][0].outcome // empty' <<< "$MESSAGES")
+    if [ -n "$OUTCOME" ]; then
+        jq -r --argjson t "$SENT_AT" \
+            '[.data[] | select(.type == "assistant" and .time.created >= $t)
+              | [.content[]? | select(.type == "text") | .text] | select(length > 0)][0] // []
+             | join("\n")' <<< "$MESSAGES"
+        [ "$OUTCOME" = "succeeded" ] || die "peer run ended with outcome: ${OUTCOME}"
+        exit 0
+    fi
+    [ "$SECONDS" -lt "$DEADLINE" ] || die "no reply after ${TIMEOUT}s (session ${SESSION_ID} is still running on ${PEER})"
+    sleep 2
+done

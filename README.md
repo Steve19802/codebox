@@ -139,6 +139,9 @@ codebox --opencode
 codebox --standalone
 codebox --no-standalone
 
+# OpenCode v2 only: let other codebox instances on PROJECT_NETWORK prompt this one
+PROJECT_NETWORK=agents codebox --expose [--alias NAME]
+
 # Show help
 codebox -h
 
@@ -166,6 +169,8 @@ Options:
       --opencode     Launch OpenCode (overrides DEFAULT_LAUNCHER)
       --standalone   Start OpenCode v2 with --standalone (overrides OPENCODE_V2_STANDALONE)
       --no-standalone  Start OpenCode v2 without --standalone (overrides OPENCODE_V2_STANDALONE)
+  -e, --expose       Let other codebox instances on PROJECT_NETWORK send prompts to this one (v2)
+      --alias NAME   Network name of an exposed instance (default: workspace folder name)
   -f, --force        Continue even in protected directories
   -h, --help         Show this help and tool help
 ---------------------------------------------------------------
@@ -453,6 +458,17 @@ automatically (or force it with `codebox --upgrade`).
 v1 session database. Config locations (`~/.config/opencode/opencode.json(c)`) are shared; v2 reads existing v1
 configuration and normalizes it in memory without rewriting the source file.
 
+**Multiple instances:** without `--standalone`, v2 runs a background service and registers it in
+`~/.local/state/opencode/service.json` with a container-local URL and PID. If containers shared that file,
+each instance would see the others' service as unreachable, then kill and replace it, so every instance keeps
+showing "backend disconnected/connected". To prevent this, each v2 container mounts its own state directory,
+`~/.local/state/opencode2/instances/<folder>-<checksum>` (keyed by workspace path, so prompt history and recent
+models and open session tabs persist per project). A second container in the same folder gets a numbered
+slot (`…-2`). On every launch, UI state files missing from the instance (prompt history, recent models,
+`latest/tui/tabs.json`, …) are copied from the project's main slot, or from the shared state directory, so
+existing tabs and history carry over. The `locks/` directory and the session database
+(`~/.local/share/opencode2`) remain shared.
+
 **What to expect in v2:** the main breaking changes are the plugin API, the server API/clients, and the terminal
 client config (layered `tui.json(c)` files become a single global `~/.config/opencode/cli.json`). Existing
 agents, commands, skills, and server config are intended to keep working. See the
@@ -473,6 +489,58 @@ To revert to stable, set `OPENCODE_CHANNEL=v1` (or remove the line) and rerun co
 setting takes effect at launch (no rebuild) and is ignored for v1, `--agy`, `--claude`, and `--bash`; passing
 either flag in those cases prints a warning. Because codebox consumes `--standalone`, it is not forwarded to
 OpenCode as a regular argument.
+
+### Agent-to-agent prompts (`--expose`)
+
+One codebox instance can send prompts to another over a Docker network. Each agent keeps working only on its
+own container's mounts: the sender never gets access to the other workspace, it only asks the other agent to
+do something there.
+
+```bash
+# One-time setup
+docker network create agents
+echo "OPENCODE_SERVER_PASSWORD=$(openssl rand -hex 24)" >> ~/path/to/codebox/.env
+
+# Instance B (receives prompts), in ~/projB
+PROJECT_NETWORK=agents codebox --expose            # reachable as "projb"
+
+# Instance A (sends prompts), in ~/projA; --expose is not needed here
+PROJECT_NETWORK=agents codebox
+# Inside A (shell tool or `codebox --bash`):
+codebox-send projb "Run the test suite and summarize the failures"
+codebox-send --session ses_... projb "Now fix the first one"   # continue the same session
+```
+
+How it works:
+
+- **Server mode:** instead of the background service, the entrypoint starts `opencode serve --hostname 0.0.0.0`
+  from the workspace folder and attaches the TUI to it (`opencode --server http://127.0.0.1:<port>`), so you
+  keep using B interactively. Sessions created remotely default to the server's working directory, so they land
+  in B's workspace without A knowing its path. `--expose` replaces `--standalone` for that instance.
+- **Addressing:** the container is named `codebox-<alias>` and joins `PROJECT_NETWORK` with the network alias
+  `<alias>` (default: the workspace folder name, lowercased; override with `--alias NAME`). The port
+  (`CODEBOX_EXPOSE_PORT`, default `4096`) is never published to the host.
+- **Authentication:** `OPENCODE_SERVER_PASSWORD` in `.env` is required. Because `.env` is passed to every
+  container, A has the password automatically; `codebox-send` uses it (user `opencode`). OpenCode hides the
+  variable from the shells it starts for the agent, so `entrypoint.sh` keeps a private copy in
+  `~/.codebox/server-password` (mode 600, inside the container only, gone when it exits) and `codebox-send`
+  reads it from there.
+- **`codebox-send`:** creates a session on the peer (or continues one with `--session`), sends the prompt
+  (arguments or stdin), waits for the run to finish (`--timeout`, default 600s) and prints the agent's final
+  reply. The session ID is printed to stderr. Use `--no-wait` to return right after sending. Brief connection
+  errors while waiting are retried. The sessions appear in B's session list, titled `From <sender>` (the
+  sender's alias, or its workspace folder name when it is not exposed).
+- **Port:** `CODEBOX_EXPOSE_PORT` in `.env` only sets the port number (for exposed instances and as the
+  default for `codebox-send`); an instance is exposed only when launched with `--expose`.
+- **Server log:** `~/.local/state/opencode/codebox-serve.log` inside B.
+
+Requirements and safeguards: `--expose` only works with OpenCode v2 launched as OpenCode, refuses to start
+without `PROJECT_NETWORK` (the default bridge has no name resolution and is shared by every container) or
+without a password, and refuses an alias that is already used by another container. `PROJECT_NETWORK` can be
+set in the shell or in `.env`, and the network must exist.
+
+Do not set `hostname` in the shared `~/.config/opencode/service.json` to expose instances: that applies to every
+non-standalone instance on every network. Never set its `remote` key either; it opens a public tunnel.
 
 ## Updating OpenCode
 

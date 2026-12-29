@@ -290,6 +290,12 @@ COPY --chown=${UID}:${GID} wl-paste /home/${USERNAME}/.local/bin/wl-paste
 RUN chmod +x /home/${USERNAME}/.local/bin/wl-paste
 ENV PATH="/home/${USERNAME}/.local/bin:${PATH}"
 
+# ========================================
+# Copy codebox-send (prompt an exposed codebox instance over the network)
+# ========================================
+COPY --chown=${UID}:${GID} codebox-send /home/${USERNAME}/.local/bin/codebox-send
+RUN chmod +x /home/${USERNAME}/.local/bin/codebox-send
+
 # TODO:
 # in .env have option for custom gitconfig, gitignore, bash_aliases paths
 # then copy from those paths instead of symlinking from dotfiles (below)
@@ -340,6 +346,12 @@ VOLUME ["/home/${USERNAME}/.config/opencode"]
 # ========================================
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
   CMD opencode --version || exit 1
+
+# ========================================
+# Revision of the scripts baked into the image (entrypoint.sh, codebox-send).
+# codebox.sh rebuilds the image when this differs from its CODEBOX_IMAGE_REV.
+# ========================================
+ENV CODEBOX_IMAGE_REV=2
 
 # ========================================
 # Set OpenCode as the entrypoint

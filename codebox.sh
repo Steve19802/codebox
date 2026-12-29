@@ -34,14 +34,26 @@ run_docker_prune() {
     echo ""
 }
 
-# Read a key from .env (returns empty if missing)
+# Read a key from .env (returns empty if missing). A trailing CR and one pair
+# of matching surrounding quotes are removed.
 read_env_value() {
     local key="$1"
     local env_file="$OPENCODE_DOCKER_DIR/.env"
-    if [ -f "$env_file" ]; then
-        grep -m1 "^${key}=" "$env_file" 2>/dev/null | cut -d= -f2 || true
+    local value
+    [ -f "$env_file" ] || return 0
+    value=$(grep -m1 "^${key}=" "$env_file" 2>/dev/null | cut -d= -f2- || true)
+    value="${value%$'\r'}"
+    if [ ${#value} -ge 2 ]; then
+        case "$value" in
+            \"*\"|\'*\') value="${value:1:${#value}-2}" ;;
+        esac
     fi
+    printf '%s\n' "$value"
 }
+
+# Revision of the scripts baked into the image (must match the Dockerfile's
+# CODEBOX_IMAGE_REV); a mismatch triggers a rebuild so changes are picked up.
+CODEBOX_IMAGE_REV=2
 
 # Fill the caller's DISPLAY_ARGS array with docker run arguments that forward
 # the host display session (used for clipboard access inside the container).
@@ -146,6 +158,46 @@ _add_x11_display_args() {
     fi
 }
 
+# Set OC_STATE_INSTANCE_DIR (caller's local) to a host state directory private
+# to this launch. OpenCode v2 registers its background service in
+# <state>/service.json with a container-local URL and PID; sharing that file
+# between containers makes every instance kill and replace the others'
+# service. The directory is keyed by workspace path so UI state (prompt
+# history, recent models, open session tabs) persists per project; a numbered
+# slot is used when a running container already mounts it. Files missing from
+# the instance are seeded from the project's main slot, or from the shared
+# state root.
+resolve_oc_state_instance_dir() {
+    local state_root="$1" workspace_dir="$2" workspace_name="$3"
+    local slug key base dir n=1 mounted file seed_src
+    slug=$(printf '%s' "$workspace_name" | tr -c 'A-Za-z0-9._-' '_')
+    key="${slug}-$(printf '%s' "$workspace_dir" | cksum | cut -d' ' -f1)"
+    base="$state_root/instances/$key"
+    mounted=$(docker ps -q 2>/dev/null \
+        | xargs -r docker inspect --format '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' 2>/dev/null || true)
+    dir="$base"
+    while grep -qxF "$dir" <<< "$mounted"; do
+        n=$((n + 1))
+        dir="${base}-${n}"
+    done
+    seed_src="$state_root"
+    if [ "$dir" != "$base" ] && [ -d "$base" ]; then
+        seed_src="$base"
+    fi
+    mkdir -p "$dir"
+    for file in kv.json model.json prompt-history.jsonl frecency.jsonl \
+            latest/tui/tabs.json latest/tui/session-list.json latest/tui/highlights.json; do
+        if [ -f "$seed_src/$file" ] && [ ! -e "$dir/$file" ]; then
+            mkdir -p "$(dirname "$dir/$file")"
+            cp -p "$seed_src/$file" "$dir/$file"
+        fi
+    done
+    # Mount points for the shared lock directory (created here so Docker does
+    # not create them as root)
+    mkdir -p "$dir/locks" "$state_root/locks"
+    OC_STATE_INSTANCE_DIR="$dir"
+}
+
 # OpenCode Docker script - run from any directory
 # Usage: codebox [options] [tool-arguments]
 # Options:
@@ -160,6 +212,8 @@ _add_x11_display_args() {
 #       --opencode     Launch OpenCode (overrides DEFAULT_LAUNCHER)
 #       --standalone   Start OpenCode v2 with --standalone (overrides OPENCODE_V2_STANDALONE)
 #       --no-standalone  Start OpenCode v2 without --standalone (overrides OPENCODE_V2_STANDALONE)
+#   -e, --expose       Let other codebox instances on PROJECT_NETWORK send prompts to this one (v2)
+#       --alias NAME   Network name of an exposed instance (default: workspace folder name)
 #   -f, --force        Continue even in protected directories
 #   -h, --help         Show this help and tool help
 #
@@ -186,6 +240,8 @@ main() {
     local CLI_CLAUDE_CONFIG_DIR=""
     local OPENCODE_MODE=false
     local STANDALONE_OVERRIDE=""
+    local EXPOSE_MODE=false
+    local CLI_ALIAS=""
 
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -234,6 +290,15 @@ main() {
                 STANDALONE_OVERRIDE=false
                 shift
                 ;;
+            -e|--expose)
+                EXPOSE_MODE=true
+                shift
+                ;;
+            --alias)
+                [ $# -ge 2 ] || exit_error "🛑 Error: --alias requires a name argument"
+                CLI_ALIAS="$2"
+                shift 2
+                ;;
             -f|--force)
                 FORCE_MODE=true
                 shift
@@ -281,6 +346,8 @@ main() {
         echo "      --opencode     Launch OpenCode (overrides DEFAULT_LAUNCHER)"
         echo "      --standalone   Start OpenCode v2 with --standalone (overrides OPENCODE_V2_STANDALONE)"
         echo "      --no-standalone  Start OpenCode v2 without --standalone (overrides OPENCODE_V2_STANDALONE)"
+        echo "  -e, --expose       Let other codebox instances on PROJECT_NETWORK send prompts to this one (v2)"
+        echo "      --alias NAME   Network name of an exposed instance (default: workspace folder name)"
         echo "  -f, --force        Continue even in protected directories"
         echo "  -h, --help         Show this help and tool help"
         echo "---------------------------------------------------------------"
@@ -440,6 +507,19 @@ main() {
         echo ""
     fi
 
+    # OpenCode v2 gets a per-instance state directory so concurrent containers
+    # do not fight over the background service registration (service.json).
+    # The lock directory stays shared, as before.
+    local OC_STATE_INSTANCE_DIR=""
+    local STATE_MOUNT_ARGS=(-v "${HOST_OC_STATE}:/home/${USERNAME}/.local/state/opencode")
+    if [ "$OPENCODE_CHANNEL" = "v2" ]; then
+        resolve_oc_state_instance_dir "$HOST_OC_STATE" "$WORKSPACE_DIR" "$(basename "$WORKSPACE_DIR")"
+        STATE_MOUNT_ARGS=(
+            -v "${OC_STATE_INSTANCE_DIR}:/home/${USERNAME}/.local/state/opencode"
+            -v "${HOST_OC_STATE}/locks:/home/${USERNAME}/.local/state/opencode/locks"
+        )
+    fi
+
     # Check if .env exists
     if [ ! -f "$OPENCODE_DOCKER_DIR/.env" ]; then
         echo "------------------------------------------------------------------------"
@@ -513,6 +593,65 @@ main() {
     elif [ -n "$STANDALONE_OVERRIDE" ] && { [ "$OPENCODE_CHANNEL" != "v2" ] || [ "$BASH_MODE" = true ] || [ "$LAUNCHER" != "opencode" ]; }; then
         echo "⚠️  Warning: --standalone/--no-standalone only applies to OpenCode v2 (OPENCODE_CHANNEL=v2); ignoring"
         echo ""
+    fi
+
+    # Docker network to join. Priority: 1. PROJECT_NETWORK in the shell
+    # environment, 2. PROJECT_NETWORK in .env, 3. none (default bridge)
+    local PROJECT_NETWORK_VALUE="${PROJECT_NETWORK:-}"
+    if [ -z "$PROJECT_NETWORK_VALUE" ]; then
+        PROJECT_NETWORK_VALUE=$(read_env_value PROJECT_NETWORK)
+    fi
+    if [ -n "$PROJECT_NETWORK_VALUE" ] && ! docker network inspect "$PROJECT_NETWORK_VALUE" >/dev/null 2>&1; then
+        exit_error "🛑 Error: Docker network '$PROJECT_NETWORK_VALUE' (PROJECT_NETWORK) does not exist.
+   Create it first, then rerun codebox:
+       docker network create $PROJECT_NETWORK_VALUE"
+    fi
+
+    # Exposed mode: OpenCode serves its API on the network so other codebox
+    # instances can send prompts (codebox-send). The agent still only sees
+    # this container's mounts.
+    local EXPOSE_ALIAS=""
+    local EXPOSE_CONTAINER_NAME=""
+    local EXPOSE_PORT=""
+    local EXPOSE_PASSWORD_FROM_SHELL=false
+    if [ -n "$CLI_ALIAS" ] && [ "$EXPOSE_MODE" != true ]; then
+        exit_error "🛑 Error: --alias only applies together with --expose"
+    fi
+    if [ "$EXPOSE_MODE" = true ]; then
+        if [ "$OPENCODE_CHANNEL" != "v2" ] || [ "$BASH_MODE" = true ] || [ "$LAUNCHER" != "opencode" ]; then
+            exit_error "🛑 Error: --expose requires OpenCode v2 (OPENCODE_CHANNEL=v2) launched as OpenCode (not --bash/--claude/--agy)"
+        fi
+        if [ -z "$PROJECT_NETWORK_VALUE" ]; then
+            exit_error "🛑 Error: --expose requires a dedicated Docker network, so only containers on it can reach the server.
+   Set PROJECT_NETWORK (shell or .env), for example:
+       docker network create agents
+       PROJECT_NETWORK=agents codebox --expose"
+        fi
+        if [ -z "$(read_env_value OPENCODE_SERVER_PASSWORD)" ]; then
+            if [ -z "${OPENCODE_SERVER_PASSWORD:-}" ]; then
+                exit_error "🛑 Error: --expose requires OPENCODE_SERVER_PASSWORD in $OPENCODE_DOCKER_DIR/.env
+   Every codebox container receives it, so peers can authenticate. For example:
+       echo \"OPENCODE_SERVER_PASSWORD=\$(openssl rand -hex 24)\" >> $OPENCODE_DOCKER_DIR/.env"
+            fi
+            EXPOSE_PASSWORD_FROM_SHELL=true
+        fi
+        EXPOSE_PORT=$(read_env_value CODEBOX_EXPOSE_PORT)
+        EXPOSE_PORT="${EXPOSE_PORT:-4096}"
+        if ! [[ "$EXPOSE_PORT" =~ ^[0-9]+$ ]] || [ "$EXPOSE_PORT" -lt 1 ] || [ "$EXPOSE_PORT" -gt 65535 ]; then
+            exit_error "🛑 Error: CODEBOX_EXPOSE_PORT must be a port number (got: $EXPOSE_PORT)"
+        fi
+        EXPOSE_ALIAS="${CLI_ALIAS:-$WORKSPACE_NAME}"
+        EXPOSE_ALIAS=$(printf '%s' "$EXPOSE_ALIAS" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | sed -E 's/-+/-/g; s/^-+//; s/-+$//')
+        if [ -z "$EXPOSE_ALIAS" ]; then
+            exit_error "🛑 Error: could not derive a network alias; pass one with --alias NAME"
+        fi
+        EXPOSE_CONTAINER_NAME="codebox-${EXPOSE_ALIAS}"
+        if docker container inspect "$EXPOSE_CONTAINER_NAME" >/dev/null 2>&1; then
+            exit_error "🛑 Error: a container named '$EXPOSE_CONTAINER_NAME' already exists (alias '$EXPOSE_ALIAS' is taken).
+   Pick another one with --alias NAME"
+        fi
+        # The exposed server replaces both the background service and --standalone
+        USE_STANDALONE=false
     fi
 
     # Ensure host directory for Antigravity CLI (agy) data persists across sessions
@@ -617,6 +756,7 @@ main() {
     IMAGE_OPENCODE_CHANNEL=$(printf '%s\n' "$IMAGE_ENV" | awk -F= '$1=="OPENCODE_CHANNEL"{print $2; exit}')
     IMAGE_ENABLE_CLAUDE_CLI=$(printf '%s\n' "$IMAGE_ENV" | awk -F= '$1=="ENABLE_CLAUDE_CLI"{print $2; exit}')
     IMAGE_CLAUDE_CODE_VERSION=$(printf '%s\n' "$IMAGE_ENV" | awk -F= '$1=="CLAUDE_CODE_VERSION"{print $2; exit}')
+    IMAGE_REV=$(printf '%s\n' "$IMAGE_ENV" | awk -F= '$1=="CODEBOX_IMAGE_REV"{print $2; exit}')
 
     ENV_ENABLE_SNAKEMAKE_STACK=$(read_env_value ENABLE_SNAKEMAKE_STACK)
     ENV_SNAKEMAKE_VERSION=$(read_env_value SNAKEMAKE_VERSION)
@@ -697,6 +837,15 @@ main() {
             REBUILD_REASON="$REBUILD_REASON; CLAUDE_CODE_VERSION changed (image: $IMAGE_CLAUDE_CODE_VERSION, current: $ENV_CLAUDE_CODE_VERSION)"
         else
             REBUILD_REASON="CLAUDE_CODE_VERSION changed (image: $IMAGE_CLAUDE_CODE_VERSION, current: $ENV_CLAUDE_CODE_VERSION)"
+        fi
+    fi
+
+    if [ -n "$IMAGE_UID" ] && [ "$IMAGE_REV" != "$CODEBOX_IMAGE_REV" ]; then
+        NEEDS_REBUILD=true
+        if [ -n "$REBUILD_REASON" ]; then
+            REBUILD_REASON="$REBUILD_REASON; codebox scripts changed (image rev: ${IMAGE_REV:-none}, current: $CODEBOX_IMAGE_REV)"
+        else
+            REBUILD_REASON="codebox scripts changed (image rev: ${IMAGE_REV:-none}, current: $CODEBOX_IMAGE_REV)"
         fi
     fi
 
@@ -782,6 +931,10 @@ main() {
     if [ "$USE_STANDALONE" = true ]; then
         echo "   OpenCode v2 mode: standalone"
     fi
+    if [ "$EXPOSE_MODE" = true ]; then
+        echo "   OpenCode v2 mode: exposed as '${EXPOSE_ALIAS}' on network '${PROJECT_NETWORK_VALUE}' (port ${EXPOSE_PORT})"
+        echo "   From a peer:      codebox-send ${EXPOSE_ALIAS} \"<prompt>\""
+    fi
     echo "   Container path: $CONTAINER_WORKDIR"
     echo "   (UID=$USER_UID, GID=$USER_GID, CODEBOX_NAME=$CODEBOX_NAME, TZ=$TZ_VALUE)"
     echo "   Environment: $OPENCODE_DOCKER_DIR/.env"
@@ -798,7 +951,12 @@ main() {
             echo "   - [OCConfig] ${HOST_OPENCODE_CONFIG_DIR} → /home/${USERNAME}/.config/opencode"
         fi
         echo "   - [OCData]   ${HOST_OC_DATA} → /home/${USERNAME}/.local/share/opencode"
-        echo "   - [OCState]  ${HOST_OC_STATE} → /home/${USERNAME}/.local/state/opencode"
+        if [ -n "$OC_STATE_INSTANCE_DIR" ]; then
+            echo "   - [OCState]  ${OC_STATE_INSTANCE_DIR} → /home/${USERNAME}/.local/state/opencode"
+            echo "   - [OCLocks]  ${HOST_OC_STATE}/locks → /home/${USERNAME}/.local/state/opencode/locks"
+        else
+            echo "   - [OCState]  ${HOST_OC_STATE} → /home/${USERNAME}/.local/state/opencode"
+        fi
         echo "   - [OCCache]  ${HOST_OC_CACHE} → /home/${USERNAME}/.cache/opencode"
         if [ "$LAUNCHER" = "agy" ]; then
             echo "   - [AGYData]  ${HOME}/.gemini → /home/${USERNAME}/.gemini"
@@ -813,14 +971,35 @@ main() {
             echo "   OAuth callback: http://127.0.0.1:1455"
         fi
     fi
-    
-    # Check if a custom network was provided via environment variable
-    NETWORK_FLAG=""
-    if [[ -v PROJECT_NETWORK ]]; then
-        NETWORK_FLAG="--network $PROJECT_NETWORK"
-        echo "   Attaching CodeBox to network: $PROJECT_NETWORK"
+
+    local NETWORK_ARGS=()
+    if [ -n "$PROJECT_NETWORK_VALUE" ]; then
+        NETWORK_ARGS=(--network "$PROJECT_NETWORK_VALUE")
+        echo "   Attaching CodeBox to network: $PROJECT_NETWORK_VALUE"
     fi
-    
+
+    # Exposed mode: stable container name and network alias so peers can
+    # address this instance; the server port stays internal to the network.
+    # CODEBOX_SERVE_PORT switches entrypoint.sh to server mode. It is always
+    # set explicitly (empty when not exposed) so a value in .env, which every
+    # container receives, cannot expose an instance by accident.
+    # CODEBOX_INSTANCE names this instance in sessions it creates on peers.
+    local EXPOSE_ARGS=(
+        -e CODEBOX_SERVE_PORT=
+        -e CODEBOX_INSTANCE="$WORKSPACE_NAME"
+    )
+    if [ "$EXPOSE_MODE" = true ]; then
+        EXPOSE_ARGS=(
+            --name "$EXPOSE_CONTAINER_NAME"
+            --network-alias "$EXPOSE_ALIAS"
+            -e CODEBOX_SERVE_PORT="$EXPOSE_PORT"
+            -e CODEBOX_INSTANCE="$EXPOSE_ALIAS"
+        )
+        if [ "$EXPOSE_PASSWORD_FROM_SHELL" = true ]; then
+            EXPOSE_ARGS+=(-e OPENCODE_SERVER_PASSWORD)
+        fi
+    fi
+
     echo "---------------------------------------------------------------"
     echo ""
     local CONFIG_MOUNT_ARGS=()
@@ -854,8 +1033,9 @@ main() {
         --rm -it
         --cap-drop ALL
         --security-opt no-new-privileges
-        $NETWORK_FLAG
+        "${NETWORK_ARGS[@]}"
         --env-file "$OPENCODE_DOCKER_DIR/.env"
+        "${EXPOSE_ARGS[@]}"
         -e CODEBOX_NAME="${CODEBOX_NAME}"
         -e TZ="$TZ_VALUE"
         -e BASH_ENV="/home/${USERNAME}/.bashrc"
@@ -863,7 +1043,7 @@ main() {
         -v "$WORKSPACE_DIR:$CONTAINER_WORKDIR"
         "${CONFIG_MOUNT_ARGS[@]}"
         -v "${HOST_OC_DATA}:/home/${USERNAME}/.local/share/opencode"
-        -v "${HOST_OC_STATE}:/home/${USERNAME}/.local/state/opencode"
+        "${STATE_MOUNT_ARGS[@]}"
         -v "${HOST_OC_CACHE}:/home/${USERNAME}/.cache/opencode"
         "${CLAUDE_MOUNT_ARGS[@]}"
         -e TERM="$TERM"
