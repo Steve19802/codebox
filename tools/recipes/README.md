@@ -126,3 +126,17 @@ Each command gets a wrapper in the store's `bin/` (on the agents' `PATH`): `bin/
 version, `bin/<command>@<version>` a specific one. A wrapper adds the tool's Ubuntu package libraries to
 `LD_LIBRARY_PATH`, applies `[env]`, and runs the command. Only that tool and the programs it starts see these
 variables.
+
+## Ubuntu packages and fonts
+
+Packages listed in `debs` are unpacked into the store as they are, so some of their links point to system paths
+the image does not have (for example fontconfig's rules in `/usr/share/fontconfig`). The installer retargets
+those links into the store when the target is in one of the tool's packages.
+
+When a tool's packages bring fontconfig or fonts (for example `fontconfig`, `fonts-liberation`,
+`fonts-dejavu-core` for a browser), the installer writes a font configuration for that tool and its wrappers set
+`FONTCONFIG_FILE` and `FONTCONFIG_PATH`, so `sans-serif`, `serif` and names such as `Arial` resolve to the stored
+fonts. A recipe's `[env]` overrides these variables.
+
+Tools installed before a fix like this was added can be updated without reinstalling: run `codebox tools repair`
+on the host.

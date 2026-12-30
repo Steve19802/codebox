@@ -53,7 +53,7 @@ read_env_value() {
 
 # Revision of the scripts baked into the image (must match the Dockerfile's
 # CODEBOX_IMAGE_REV); a mismatch triggers a rebuild so changes are picked up.
-CODEBOX_IMAGE_REV=10
+CODEBOX_IMAGE_REV=11
 
 # Lowercase a name and reduce it to a network alias: [a-z0-9-], no leading,
 # trailing or repeated dashes, at most 63 characters.
@@ -1299,7 +1299,7 @@ _tools_installer() {
         "$@"
 }
 
-# codebox tools install|list|recipes|remove|default|path|proposals|show|
+# codebox tools install|list|recipes|remove|default|repair|path|proposals|show|
 # approve|reject|prune|service|audit
 # Installer commands run in a short-lived container from the codebox image,
 # with the store mounted read-write at the path agents see it (read-only) at.
@@ -1307,7 +1307,7 @@ tools_command() {
     local sub="${1:-}"
     [ $# -gt 0 ] && shift
     case "$sub" in
-        install|list|recipes|remove|default|path) ;;
+        install|list|recipes|remove|default|repair|path) ;;
         service) tools_service_command "$@"; return 0 ;;
         audit) tools_audit_command "$@"; return 0 ;;
         proposals) tools_proposals_command "$@"; return 0 ;;
@@ -1324,6 +1324,7 @@ tools_command() {
             echo "       codebox tools remove NAME@VERSION             Remove an installed version"
             echo "       codebox tools prune [--keep N] [--dry-run] [--yes]"
             echo "                                                     Remove old versions (shows them, then asks)"
+            echo "       codebox tools repair                          Apply newer installer fixes to installed tools"
             echo "       codebox tools path                            Print the store directory on the host"
             echo "       codebox tools proposals [--json]              List the recipes agents proposed"
             echo "       codebox tools show ID                         Review a proposal (summary, recipe, diff)"
@@ -1339,7 +1340,7 @@ tools_command() {
             return 0
             ;;
         *)
-            exit_error "🛑 Error: unknown tools command '$sub' (expected install, list, recipes, remove, default, prune, path, proposals, show, approve, reject, service or audit)"
+            exit_error "🛑 Error: unknown tools command '$sub' (expected install, list, recipes, remove, default, prune, repair, path, proposals, show, approve, reject, service or audit)"
             ;;
     esac
 
@@ -1786,7 +1787,7 @@ main() {
         echo "Usage: codebox [options] [tool-arguments]"
         echo "       codebox exchange status|stop [NET]|audit [--net NET] [--alias A] [--name TEXT] [--json]"
         echo "       codebox tools recipes|install NAME[@VERSION]|list|default NAME@VERSION|remove NAME@VERSION|path"
-        echo "       codebox tools prune [--keep N] [--dry-run] [--yes]"
+        echo "       codebox tools prune [--keep N] [--dry-run] [--yes], codebox tools repair"
         echo "       codebox tools proposals [--json]|show ID|approve ID [--force]|reject ID"
         echo "       codebox tools service status|stop, codebox tools audit [--name TEXT] [--instance NAME] [--json]"
         echo "Options:"

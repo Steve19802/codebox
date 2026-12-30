@@ -166,7 +166,7 @@ codebox --update --version
 Usage: codebox [options] [tool-arguments]
        codebox exchange status|stop [NET]|audit [--net NET] [--alias A] [--name TEXT] [--json]
        codebox tools recipes|install NAME[@VERSION]|list|default NAME@VERSION|remove NAME@VERSION|path
-       codebox tools prune [--keep N] [--dry-run] [--yes]
+       codebox tools prune [--keep N] [--dry-run] [--yes], codebox tools repair
        codebox tools proposals [--json]|show ID|approve ID [--force]|reject ID
        codebox tools service status|stop, codebox tools audit [--name TEXT] [--instance NAME] [--json]
 Options:
@@ -776,6 +776,7 @@ codebox tools list                       # installed tools and versions
 codebox tools default blender@4.2.3      # version used when an agent asks for "blender"
 codebox tools remove blender@4.2.3
 codebox tools prune                      # remove old versions: shows them, then asks (--keep N, --dry-run, --yes)
+codebox tools repair                     # apply newer installer fixes to installed tools
 codebox tools path                       # the store directory on the host
 ```
 
