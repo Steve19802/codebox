@@ -70,8 +70,16 @@ EOF
 - If a tool you need is missing, ask the user to install it with \`codebox tools install NAME\` (\`codebox tools recipes\` lists what is available) instead of downloading or copying it into the project.
 EOF
     fi
-    cat <<EOF
+    if [ -n "${CODEBOX_TOOLS_SOCKET:-}" ]; then
+        cat <<EOF
+- If there is no recipe for a tool, write one in a temporary file outside the project (format in \`/opt/codebox/recipes/builtin/README.md\`, examples next to it), using the publisher's official https download and a checksum source. Submit it with \`codebox-tools propose FILE --message "why it is needed"\` (this installs nothing), ask the user to review and approve it on the host (\`codebox tools show ID\`, \`codebox tools approve ID\`), then install it with \`codebox-tools install NAME\` once approved.
+EOF
+    else
+        cat <<EOF
 - If there is no recipe for a tool, write one: the format is in \`/opt/codebox/recipes/builtin/README.md\`, with examples next to it (\`blender.toml\`, \`freecad.toml\`). Use the publisher's official download and a checksum source (a checksum file, the GitHub release digest, or a pinned SHA-256 you verified). Show the recipe to the user and ask them to save it as \`~/.local/share/codebox/tools/recipes/NAME.toml\` on the host; you cannot add recipes yourself.
+EOF
+    fi
+    cat <<EOF
 - Language packages (npm, pip, ...) are not shared tools: keep project dependencies inside the project; anything installed outside it lasts only for this session.
 EOF
 }

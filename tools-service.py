@@ -6,8 +6,10 @@ Agents reach it over a unix socket (HTTP/1.1) with a per-instance bearer token
 read-only recipe directories: agents choose a recipe name and optionally a
 version, never URLs, checksums or commands. The checksum must come from the
 recipe (the installer runs with --require-recipe-checksum). Installed versions
-are immutable and agents cannot remove tools or change defaults. Every request
-is appended to a monthly JSONL audit log. Python standard library only.
+are immutable and agents cannot remove tools or change defaults. Agents may
+propose new recipes: those are only stored (in --proposals) for the user to
+review and approve on the host; this service never installs from them. Every
+request is appended to a monthly JSONL audit log. Python standard library only.
 
 Endpoints (all but /health need "Authorization: Bearer <token>"):
   GET  /health    {"ok": true}
@@ -17,6 +19,13 @@ Endpoints (all but /health need "Authorization: Bearer <token>"):
                   streams the installer's output as text/plain lines, then
                   "CODEBOX-TOOLS-RESULT ok[ already installed]" or
                   "CODEBOX-TOOLS-RESULT error <message>"
+  POST /propose   {"recipe": "<TOML>", "name": "...", "message": "..."} (name and
+                  message optional): validates the recipe with installer
+                  `check` and stores it in --proposals for the user to review
+                  and approve on the host; 201 {"id", "name", "summary"}.
+                  Proposing never installs anything.
+
+With --max-store-size, installs that would grow the store beyond it fail.
 
 An install runs in its own thread and finishes even if the client goes away;
 a second request for the same NAME@VERSION attaches to the running install.
@@ -24,22 +33,31 @@ a second request for the same NAME@VERSION attaches to the running install.
 
 import argparse
 import datetime as dt
+import hashlib
 import hmac
 import http.server
 import importlib.util
 import json
 import os
+import secrets
+import shutil
 import signal
 import socket
 import socketserver
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import tomllib
 
 RESULT = "CODEBOX-TOOLS-RESULT"
 MAX_BODY = 4096
+MAX_PROPOSE_BODY = 512 * 1024
+MAX_RECIPE = 64 * 1024
+MAX_MESSAGE = 500
+MAX_PENDING = 20
 MAX_TOKEN_FILE = 4096
 QUERY_TIMEOUT = 60
 INSTALL_TIMEOUT = 3 * 3600
@@ -194,6 +212,7 @@ class Service:
         self.stopping = False
         self.active = 0
         self.idle = threading.Condition()
+        self.proposals_lock = threading.Lock()
 
     def handler_started(self):
         with self.idle:
@@ -244,8 +263,9 @@ class Service:
         """Validate a request against the recipes; return (version, None) or (None, (code, message))."""
         recipes = self.inst.find_recipes(self.cfg.recipes)
         if name not in recipes:
-            return None, (404, f"no recipe named {name!r} (`codebox-tools recipes` lists them; "
-                               "ask the user to add a recipe)")
+            hint = ("write a recipe and submit it with `codebox-tools propose FILE`" if self.cfg.proposals
+                    else "ask the user to add a recipe")
+            return None, (404, f"no recipe named {name!r} (`codebox-tools recipes` lists them; {hint})")
         try:
             recipe = self.inst.load_recipe(recipes[name])
         except self.inst.Fail as e:
@@ -279,9 +299,12 @@ class Service:
     def run_job(self, job):
         ref = f"{job.name}@{job.version}"
         last_error = None
+        args = ["install", ref]
+        if self.cfg.max_store_size:
+            args += ["--max-store-size", str(self.cfg.max_store_size)]
         try:
             job.proc = subprocess.Popen(
-                self.installer_cmd("install", ref), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                self.installer_cmd(*args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, env=self.installer_env(), start_new_session=True)
             killer = threading.Timer(INSTALL_TIMEOUT, self.interrupt, args=(job, signal.SIGKILL))
             killer.daemon = True
@@ -316,6 +339,78 @@ class Service:
             else:
                 msg = last_error or f"installer exited with status {rc}"
             job.finish("error", f"error {msg}", msg)
+
+    def check_recipe(self, recipe, name):
+        """Run installer `check` on the recipe text; return (summary, None) or (None, error)."""
+        with tempfile.TemporaryDirectory(prefix="codebox-propose-") as tmp:
+            path = os.path.join(tmp, "proposal.toml")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(recipe)
+            args = ["check", path, "--json", "--require-recipe-checksum"]
+            if name:
+                args += ["--name", name]
+            try:
+                return self.query(*args), None
+            except subprocess.TimeoutExpired:
+                return None, "checking the recipe timed out"
+            except ValueError:
+                return None, "the installer returned an invalid summary"
+            except RuntimeError as e:
+                msg = str(e).removeprefix("Error: ").replace(f"invalid recipe {path}: ", "")
+                msg = msg.replace(path, "the recipe")
+                return None, msg
+
+    def pending(self, instance):
+        """Number of proposals from this instance still waiting for the user."""
+        count = 0
+        try:
+            entries = list(os.scandir(self.cfg.proposals))
+        except OSError:
+            return 0
+        for entry in entries:
+            if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
+                continue
+            try:
+                with open(os.path.join(entry.path, "meta.json"), encoding="utf-8") as f:
+                    meta = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if isinstance(meta, dict) and meta.get("instance") == instance:
+                count += 1
+        return count
+
+    def store_proposal(self, recipe_bytes, summary, who, message):
+        """Write <proposals>/<id>/{recipe.toml,meta.json} atomically; return the id."""
+        base = self.cfg.proposals
+        tmp = tempfile.mkdtemp(prefix=".tmp-", dir=base)
+        try:
+            os.chmod(tmp, 0o700)
+            now = utc_now()
+            meta = {"id": None, "name": summary["name"], "instance": who["instance"],
+                    "workspace": who["workspace"], "time": iso(now),
+                    "sha256": hashlib.sha256(recipe_bytes).hexdigest()}
+            if message:
+                meta["message"] = message
+            meta["summary"] = summary
+            for _ in range(10):
+                pid = f"{now.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
+                if not os.path.lexists(os.path.join(base, pid)):
+                    break
+            else:
+                raise RuntimeError("could not pick a free proposal id")
+            meta["id"] = pid
+            for fname, data in (("recipe.toml", recipe_bytes),
+                                ("meta.json", (json.dumps(meta, indent=2) + "\n").encode())):
+                fd = os.open(os.path.join(tmp, fname), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+            os.rename(tmp, os.path.join(base, pid))
+            return pid
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
 
     def interrupt(self, job, sig):
         proc = job.proc
@@ -386,7 +481,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 self._error(405, "method not allowed", allow="GET")
             return
-        routes = {"/recipes": "GET", "/tools": "GET", "/install": "POST"}
+        routes = {"/recipes": "GET", "/tools": "GET", "/install": "POST", "/propose": "POST"}
         SERVICE.handler_started()
         try:
             if path not in routes:
@@ -404,6 +499,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._error(401, "missing or unknown token")
             if path == "/install":
                 return self._install()
+            if path == "/propose":
+                return self._propose()
             self.rec["action"] = path[1:]
             try:
                 data = SERVICE.query("recipes" if path == "/recipes" else "list", "--json")
@@ -456,18 +553,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _error(self, status, message, allow=None):
         self._json(status, {"error": message}, {"Allow": allow} if allow else None)
 
-    def _read_json(self):
+    def _read_json(self, limit=MAX_BODY):
         """Return (body, None) or (None, (code, message))."""
         if "Transfer-Encoding" in self.headers:
             return None, (411, "Content-Length required")
         length = (self.headers.get("Content-Length") or "").strip()
         if not length.isdigit():
             return None, (411, "Content-Length required")
-        if int(length) > MAX_BODY:
+        if int(length) > limit:
             return None, (413, "request body too large")
         raw = self.rfile.read(int(length))
         try:
-            body = json.loads(raw)
+            body = json.loads(raw.decode("utf-8"))
+        except UnicodeDecodeError:
+            return None, (400, "request body is not valid UTF-8")
         except ValueError:
             return None, (400, "request body is not valid JSON")
         if not isinstance(body, dict):
@@ -536,6 +635,64 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not connected:
             self.rec["client_disconnected"] = True
 
+    def _propose(self):
+        self.rec["action"] = "propose"
+        self.close_connection = True
+        if not SERVICE.cfg.proposals:
+            self.rec["error"] = "proposals are not enabled"
+            return self._error(503, "recipe proposals are not enabled in this tools service; ask the user "
+                                    "to save the recipe as ~/.local/share/codebox/tools/recipes/NAME.toml")
+        body, err = self._read_json(MAX_PROPOSE_BODY)
+        recipe = name = message = None
+        if err is None:
+            unknown = set(body) - {"recipe", "name", "message"}
+            recipe, name, message = body.get("recipe"), body.get("name"), body.get("message")
+            if unknown:
+                err = (400, f"unknown field(s): {', '.join(sorted(unknown))} (only recipe, name and message)")
+            elif not isinstance(recipe, str) or not recipe.strip():
+                err = (400, "recipe must be the recipe's TOML text")
+            elif name is not None and (not isinstance(name, str) or not INST.NAME_RE.fullmatch(name)):
+                err = (400, "invalid tool name")
+            elif message is not None and not isinstance(message, str):
+                err = (400, "message must be a string")
+            elif message is not None and len(message) > MAX_MESSAGE:
+                err = (400, f"message is longer than {MAX_MESSAGE} characters")
+            elif message is not None and INST.bad_chars(message, ""):
+                err = (400, "message must be one line of text without control characters")
+        recipe_bytes = None
+        if err is None:
+            try:
+                recipe_bytes = recipe.encode("utf-8")
+            except UnicodeEncodeError:
+                err = (400, "recipe is not valid UTF-8")
+        if err is None and len(recipe_bytes) > MAX_RECIPE:
+            err = (413, f"recipe is larger than {MAX_RECIPE // 1024} KiB")
+        if err is None and name is None:
+            try:
+                parsed = tomllib.loads(recipe).get("name")
+                if not isinstance(parsed, str):
+                    err = (400, "the recipe has no name field (a string); add one or pass --name NAME")
+            except tomllib.TOMLDecodeError:
+                pass  # `check` reports it
+        if err is None:
+            self.rec["name"] = name
+            with SERVICE.proposals_lock:
+                if SERVICE.pending(self.who["instance"]) >= MAX_PENDING:
+                    err = (429, f"this instance already has {MAX_PENDING} proposals waiting for the user; "
+                                "ask them to review those first (`codebox tools proposals` on the host)")
+                else:
+                    summary, problem = SERVICE.check_recipe(recipe, name)
+                    if problem:
+                        err = (400, f"recipe rejected: {problem}")
+                    else:
+                        self.rec["name"] = summary["name"]
+                        pid = SERVICE.store_proposal(recipe_bytes, summary, self.who, message or None)
+        if err is not None:
+            self.rec.update(status="denied" if err[0] == 429 else "error", error=err[1])
+            return self._error(*err)
+        self.rec.update(status="ok", id=pid)
+        self._json(201, {"id": pid, "name": summary["name"], "summary": summary})
+
     def _chunk(self, text):
         """Send one chunk (empty text ends the body); False once the client is gone."""
         data = text.encode()
@@ -577,9 +734,25 @@ def main():
     ap.add_argument("--audit", required=True, help="directory for the monthly JSONL audit logs")
     ap.add_argument("--store", required=True, help="tools store (read-write)")
     ap.add_argument("--recipes", required=True, help="colon-separated recipe directories")
+    ap.add_argument("--proposals", help="directory for recipe proposals (read-write); /propose is "
+                                        "disabled without it")
+    ap.add_argument("--max-store-size", type=int, default=0, metavar="BYTES",
+                    help="refuse agent installs that would grow the store beyond BYTES (0: no limit)")
     ap.add_argument("--installer", default=INSTALLER, help=argparse.SUPPRESS)
     cfg = ap.parse_args()
     os.umask(0o022)
+    if cfg.max_store_size < 0:
+        fail("--max-store-size must be 0 (no limit) or more")
+    if cfg.proposals:
+        try:
+            os.makedirs(cfg.proposals, mode=0o700, exist_ok=True)
+            for entry in os.listdir(cfg.proposals):
+                if entry.startswith(".tmp-"):
+                    shutil.rmtree(os.path.join(cfg.proposals, entry), ignore_errors=True)
+            probe = tempfile.mkdtemp(prefix=".tmp-", dir=cfg.proposals)
+            os.rmdir(probe)
+        except OSError as e:
+            fail(f"cannot write recipe proposals in {cfg.proposals}: {e}")
 
     try:
         INST = load_installer(cfg.installer)
@@ -609,7 +782,10 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
     threading.Thread(target=server.serve_forever, name="http", daemon=True).start()
-    log(f"codebox tools service listening on {cfg.socket} (store {cfg.store}, recipes {cfg.recipes})")
+    quota = f", quota {cfg.max_store_size} bytes" if cfg.max_store_size else ""
+    proposals = f", proposals {cfg.proposals}" if cfg.proposals else ""
+    log(f"codebox tools service listening on {cfg.socket} (store {cfg.store}, recipes {cfg.recipes}"
+        f"{quota}{proposals})")
     while not stop.wait(3600):
         pass
     log("shutting down")

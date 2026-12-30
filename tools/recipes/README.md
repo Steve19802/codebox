@@ -14,6 +14,58 @@ defaults. Only recipes that provide their own checksum for the requested version
 `github_release`, see [Checksums](#checksums)) can be installed by agents. `--sha256` is only accepted from
 `codebox tools install` on the host.
 
+## Proposals
+
+An agent that needs a tool with no recipe can write one and submit it; proposing installs nothing.
+
+```bash
+# Inside a codebox instance (the draft lives outside the project, e.g. in /tmp)
+codebox-tools propose /tmp/fzf.toml --message "fuzzy finder for the test scripts"
+```
+
+The tools service checks the recipe with `tools-installer.py check` (below) and refuses it if it is invalid. A valid
+one is stored in `~/.local/share/codebox/tools/service/proposals/<id>/` (the exact recipe, plus who sent it, why,
+and the check summary) and audited. Each instance can have at most 20 proposals waiting.
+
+```bash
+# On the host
+codebox tools proposals                  # waiting proposals
+codebox tools show ID                    # the recipe, the summary and its warnings
+codebox tools approve ID                 # save it as one of your recipes
+codebox tools reject ID
+```
+
+Once approved, the agent installs it like any other recipe. Review the download URL, the checksum source and any
+`[env]` variables before approving: the summary flags unusual ones (`LD_PRELOAD`, `PATH`-like variables, a checksum
+from another host, or a pinned hash for a download that is not from GitHub).
+
+### Checking a recipe
+
+`check` validates a recipe without downloading or installing anything:
+
+```bash
+tools-installer.py check fzf.toml [--name NAME] [--json] [--require-recipe-checksum]
+```
+
+It is stricter than an install: every field is checked, `url` and `checksum_url` must be `https://`, the templates
+must render for `default_version` (which is required), command paths must stay inside the tool (no `..`), and
+control characters are refused. `--require-recipe-checksum` (used for proposals) also requires a checksum source
+for `default_version`. `--json` prints the summary used for review.
+
+## Size quota and pruning
+
+Set `TOOLS_MAX_SIZE` (such as `50G`) in `.env` to cap the store for agent installs: the service refuses an install
+whose download does not fit, and discards a new version that ends up over the quota. Installs from the host are
+not limited.
+
+```bash
+codebox tools prune --dry-run            # what would be removed
+codebox tools prune [--keep N]           # remove it
+```
+
+`prune` removes every installed version that is neither a tool's default nor among its `N` newest other versions
+(default 0), the Ubuntu packages no remaining version uses, and stale work directories. Only the host can prune.
+
 ## Example
 
 ```toml

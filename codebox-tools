@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Install catalog tools into the shared tools store through the codebox tools
-# service (the user approves each install).
+# service (the user approves each install), and propose recipes for new tools
+# (the user reviews and approves them on the host).
 set -Eeuo pipefail
 
 PROG=codebox-tools
@@ -13,6 +14,9 @@ Commands:
   recipes [--json]          Tools that can be installed (recipes) and their default versions
   list [--json]             Installed shared tools, versions and commands
   install NAME[@VERSION]    Install a recipe into the shared store (default: the recipe's version)
+  propose FILE [--name NAME] [--message TEXT]
+                            Submit a recipe for a tool that has none, for the user to
+                            review and approve on the host. Never installs anything
 
 Installed tools are shared by all codebox instances, kept between sessions,
 and their commands are on PATH (/opt/codebox/tools/bin). Only recipes that
@@ -20,7 +24,15 @@ carry their own checksum can be installed from here; other tools need the
 user (`codebox tools install` on the host). Installs can take several minutes
 and keep going in the background if this command is interrupted: check with
 `codebox-tools list`. Installed versions cannot be removed or replaced from
-here.
+here. The user may cap the store's size; an install that does not fit fails.
+
+Proposals: write the recipe (format: /opt/codebox/recipes/builtin/README.md)
+in a temporary file outside the project, e.g. /tmp/NAME.toml. It is checked
+(https downloads, a checksum source, valid fields) and stored for the user,
+who reviews it with `codebox tools show ID` and approves it with
+`codebox tools approve ID` on the host. Then `codebox-tools install NAME`.
+--name defaults to the recipe's name field; --message (one line, at most 500
+characters) tells the user why the tool is needed.
 
 Exit status of install: 0 installed (or already installed), 1 failed,
 2 the connection dropped before the result (the install continues).
@@ -83,6 +95,22 @@ http_fail() {
     esac
 }
 
+# post PATH REQUEST_FILE BODY_FILE -> dies unless HTTP 2xx
+post() {
+    local rc=0 code
+    code=$(curl -sS -K "$CURL_CFG" --unix-socket "$SOCKET" --connect-timeout 5 --max-time 90 \
+        -H 'Content-Type: application/json' --data-binary "@$2" \
+        -o "$3" -w '%{http_code}' "${BASE_URL}$1" 2>/dev/null) || rc=$?
+    if [ -z "$code" ] || [ "$code" = 000 ]; then
+        case "$rc" in
+            7) die "$UNREACHABLE" ;;
+            *) die "no valid reply from the tools service at ${SOCKET} (curl exit ${rc})" ;;
+        esac
+    fi
+    [[ "$code" == 2?? ]] || http_fail "$code" "$3"
+    [ "$rc" -eq 0 ] || die "transfer with the tools service was interrupted (curl exit ${rc})"
+}
+
 # get PATH BODY_FILE -> dies unless HTTP 2xx
 get() {
     local rc=0 code
@@ -136,6 +164,38 @@ cmd_list() {
           "  commands: " + (.commands | join(", ")),
           (if .notes != "" then "  notes: " + .notes else empty end)
         end' "$body"
+}
+
+cmd_propose() {
+    local file="$1" req body id name
+    [ -f "$file" ] || die "no such file: ${file}"
+    [ -r "$file" ] || die "cannot read ${file}"
+    [ "$(wc -c < "$file")" -le 65536 ] || die "${file} is larger than 64 KiB"
+    if command -v iconv >/dev/null 2>&1; then
+        iconv -f UTF-8 -t UTF-8 "$file" >/dev/null 2>&1 || die "${file} is not valid UTF-8"
+    fi
+    if [ -n "$NAME" ]; then
+        [[ "$NAME" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]] || die "invalid tool name: ${NAME}"
+    fi
+    [ "${#MESSAGE}" -le 500 ] || die "--message is longer than 500 characters"
+    new_tmp req
+    new_tmp body
+    jq -n --rawfile recipe "$file" --arg name "$NAME" --arg message "$MESSAGE" \
+        '{recipe: $recipe} + (if $name != "" then {name: $name} else {} end)
+         + (if $message != "" then {message: $message} else {} end)' > "$req" \
+        || die "cannot encode ${file}"
+    post /propose "$req" "$body"
+    id=$(jq -r '.id' "$body")
+    name=$(jq -r '.name' "$body")
+    echo "Proposed a recipe for ${name}: ${id}"
+    jq -r '.summary.warnings[]? | "  warning: " + .' "$body"
+    cat <<EOF
+Nothing was installed. Ask the user to review the recipe on the host with
+  codebox tools show ${id}
+and, if it looks right, to approve it with
+  codebox tools approve ${id}
+Once approved, install it with: codebox-tools install ${name}
+EOF
 }
 
 INSTALL_DONE=false
@@ -202,10 +262,20 @@ cmd_install() {
 }
 
 JSON=false
+NAME=""
+MESSAGE=""
+NAME_SET=false
+MESSAGE_SET=false
 ARGS=()
 while [[ $# -gt 0 ]]; do
     case $1 in
         --json) JSON=true; shift ;;
+        --name|--message)
+            [[ $# -ge 2 ]] || die "$1 needs a value"
+            if [ "$1" = --name ]; then NAME="$2"; NAME_SET=true; else MESSAGE="$2"; MESSAGE_SET=true; fi
+            shift 2 ;;
+        --name=*) NAME="${1#--name=}"; NAME_SET=true; shift ;;
+        --message=*) MESSAGE="${1#--message=}"; MESSAGE_SET=true; shift ;;
         -h|--help) usage; exit 0 ;;
         --) shift; ARGS+=("$@"); break ;;
         -?*) die "unknown option: $1 (see --help)" ;;
@@ -215,6 +285,9 @@ done
 
 [ ${#ARGS[@]} -ge 1 ] || { usage >&2; exit 1; }
 COMMAND="${ARGS[0]}"
+if [ "$COMMAND" != propose ] && { [ "$NAME_SET" = true ] || [ "$MESSAGE_SET" = true ]; }; then
+    die "--name and --message are only for propose"
+fi
 case "$COMMAND" in
     recipes|list)
         [ ${#ARGS[@]} -eq 1 ] || { usage >&2; exit 1; }
@@ -227,5 +300,11 @@ case "$COMMAND" in
         check_socket
         load_token
         cmd_install "${ARGS[1]}" ;;
+    propose)
+        [ ${#ARGS[@]} -eq 2 ] || die "usage: ${PROG} propose FILE [--name NAME] [--message TEXT]"
+        [ "$JSON" = false ] || die "--json is not supported by propose"
+        check_socket
+        load_token
+        cmd_propose "${ARGS[1]}" ;;
     *) die "unknown command: ${COMMAND} (see --help)" ;;
 esac

@@ -10,11 +10,17 @@ embed their install path). Python standard library only.
 Usage:
   tools-installer.py [--store DIR] [--recipes DIR[:DIR...]] [--require-recipe-checksum]
                      [--keep-default] COMMAND
-    install NAME[@VERSION] [--sha256 HASH]
+    install NAME[@VERSION] [--sha256 HASH] [--max-store-size BYTES]
     list [--json]            installed tools, versions, commands, default
     recipes [--json]         available recipes
     remove NAME@VERSION
     default NAME@VERSION     point the unversioned wrappers at VERSION
+    check FILE [--name NAME] [--json] [--require-recipe-checksum]
+                             validate a recipe file (no network, no store)
+    prune [--keep N] [--dry-run] [--json]
+                             remove versions that are neither a default nor
+                             among a tool's N newest others, unused Ubuntu
+                             packages and stale work dirs
 
 --recipes is a colon-separated list of directories of <name>.toml files; a
 later directory overrides an earlier one by name (user recipes override the
@@ -25,6 +31,12 @@ requests) refuses --sha256: the checksum must come from the recipe itself.
 --keep-default (also passed by the service) makes `install` leave an existing
 default version alone, so agents never change which version others get.
 `install` exits with status 3 when the version is already installed.
+--max-store-size (passed by the service when a quota is set) refuses an install
+that would make the store larger than BYTES (apparent size of its files).
+
+`check` is stricter than loading a recipe for install: https only, templates
+must render for default_version, no control characters. It vets recipes that
+agents propose (tools-service.py) before the user reviews them.
 
 Store layout:
   pkgs/<name>/<version>/   tool payload, immutable once installed
@@ -76,6 +88,7 @@ import argparse
 import datetime as dt
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import platform
@@ -124,6 +137,16 @@ class AlreadyInstalled(Fail):
     pass
 
 
+class QuotaExceeded(Fail):
+    pass
+
+
+def quota_message(size, quota, what):
+    return (f"the shared tools store would exceed its size quota: it uses {human(size)} of "
+            f"{human(quota)} and {what}; ask the user to free space on the host (`codebox tools prune`, "
+            "`codebox tools remove NAME@VERSION`) or to raise TOOLS_MAX_SIZE")
+
+
 def info(message):
     print(message, file=sys.stderr, flush=True)
 
@@ -166,6 +189,11 @@ def load_recipe(path):
             r = tomllib.load(f)
     except (OSError, tomllib.TOMLDecodeError) as e:
         raise Fail(f"invalid recipe {path}: {e}")
+    return parse_recipe(r, stem, path)
+
+
+def parse_recipe(r, name, path, name_source="the file name"):
+    """Validate and normalize a parsed recipe whose name must be `name`."""
 
     def bad(msg):
         raise Fail(f"invalid recipe {path}: {msg}")
@@ -173,9 +201,9 @@ def load_recipe(path):
     unknown = set(r) - RECIPE_KEYS
     if unknown:
         bad(f"unknown key(s): {', '.join(sorted(unknown))}")
-    r.setdefault("name", stem)
-    if r["name"] != stem:
-        bad(f"name {r['name']!r} does not match the file name")
+    r.setdefault("name", name)
+    if r["name"] != name:
+        bad(f"name {r['name']!r} does not match {name_source}")
     for key in ("description", "notes", "default_version", "url", "file_name",
                 "checksum_url", "github_release", "github_tag", "asset"):
         if key in r and not isinstance(r[key], str):
@@ -296,8 +324,10 @@ def human(n):
         n /= 1024
 
 
-def download(url, dest, expected):
-    """Stream url to dest, hashing as it goes; fail unless sha256 == expected."""
+def download(url, dest, expected, quota=None):
+    """Stream url to dest, hashing as it goes; fail unless sha256 == expected.
+
+    quota: (store size, max store size) - refuse a download that cannot fit."""
     info(f"Downloading {url}")
     sha = hashlib.sha256()
     done = 0
@@ -305,7 +335,12 @@ def download(url, dest, expected):
     last = 0.0
     last_pct = -10
     with http_open(url) as resp, open(dest, "wb") as out:
-        total = int(resp.headers.get("Content-Length") or 0)
+        try:
+            total = max(0, int(resp.headers.get("Content-Length") or 0))
+        except ValueError:
+            total = 0
+        if quota and total and quota[0] + total > quota[1]:
+            raise QuotaExceeded(quota_message(quota[0], quota[1], f"the download is {human(total)}"))
         while True:
             chunk = resp.read(CHUNK)
             if not chunk:
@@ -313,6 +348,9 @@ def download(url, dest, expected):
             out.write(chunk)
             sha.update(chunk)
             done += len(chunk)
+            if quota and quota[0] + done > quota[1]:
+                raise QuotaExceeded(quota_message(quota[0], quota[1],
+                                                  f"the download passed {human(done)} and is still going"))
             now = time.monotonic()
             pct = done * 100 // total if total else -1
             if tty and now - last >= 0.2:
@@ -615,7 +653,7 @@ class Store:
     def p(self, *parts):
         return os.path.join(self.path, *parts)
 
-    def lock(self):
+    def lock(self, clean=True):
         try:
             os.makedirs(self.path, exist_ok=True)
             fd = os.open(self.p(".lock"), os.O_RDWR | os.O_CREAT, 0o644)
@@ -627,9 +665,15 @@ class Store:
             info("Waiting for another tools command to finish...")
             fcntl.flock(fd, fcntl.LOCK_EX)
         self.lock_fd = fd
+        if not clean:
+            return
         for entry in os.listdir(self.path):
             if entry.startswith(".tmp-"):
                 rmtree(self.p(entry))
+
+    def size(self):
+        """Apparent size of the store's files (hard links counted once)."""
+        return tree_size(self.path, set(), skip=(".lock",))
 
     def load(self):
         try:
@@ -662,6 +706,47 @@ class Store:
 
     def mkwork(self):
         return tempfile.mkdtemp(dir=self.path, prefix=".tmp-")
+
+
+def tree_size(path, seen, skip=()):
+    """Sum st_size of every non-directory under path (or of path itself), without
+    following symlinks; inodes already in `seen` are not counted again."""
+
+    def count(st):
+        if st.st_nlink > 1:
+            key = (st.st_dev, st.st_ino)
+            if key in seen:
+                return 0
+            seen.add(key)
+        return st.st_size
+
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0
+    if not stat.S_ISDIR(st.st_mode):
+        return count(st)
+    total = 0
+    stack = [path]
+    while stack:
+        d = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                if d == path and e.name in skip:
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(e.path)
+                else:
+                    total += count(st)
+    return total
 
 
 def rmtree(path):
@@ -744,7 +829,8 @@ def sync_wrappers(store, index):
             rmtree(os.path.join(bindir, fname))
 
 
-def gc_debs(store, index):
+def unused_debs(store, index):
+    """[(pkg, version dir name)] of unpacked packages no installed version uses."""
     used = set()
     for tool in index["tools"].values():
         for v in tool["versions"].values():
@@ -752,14 +838,24 @@ def gc_debs(store, index):
                 used.add((pkg, deb_dirname(ver)))
     root = store.p("debs")
     if not os.path.isdir(root):
-        return
-    for pkg in os.listdir(root):
-        pdir = os.path.join(root, pkg)
-        for ver in os.listdir(pdir):
-            if (pkg, ver) not in used:
-                rmtree(os.path.join(pdir, ver))
-        if not os.listdir(pdir):
-            os.rmdir(pdir)
+        return []
+    return [(pkg, ver) for pkg in sorted(os.listdir(root)) if os.path.isdir(os.path.join(root, pkg))
+            for ver in sorted(os.listdir(os.path.join(root, pkg))) if (pkg, ver) not in used]
+
+
+def rmdir_if_empty(path):
+    if os.path.isdir(path) and not os.path.islink(path) and not os.listdir(path):
+        try:
+            os.rmdir(path)
+        except PermissionError:
+            os.chmod(os.path.dirname(path), 0o755)
+            os.rmdir(path)
+
+
+def gc_debs(store, index):
+    for pkg, ver in unused_debs(store, index):
+        rmtree(store.p("debs", pkg, ver))
+        rmdir_if_empty(store.p("debs", pkg))
 
 
 def refresh_tool_summary(tool):
@@ -783,6 +879,8 @@ def parse_ref(ref, need_version):
 
 def cmd_install(args):
     name, version = parse_ref(args.ref, False)
+    if args.max_store_size < 0:
+        raise Fail("--max-store-size must be 0 (no limit) or more")
     cli_sha = None
     if args.sha256 and args.require_recipe_checksum:
         raise Fail("--sha256 is not accepted here: the checksum must come from the recipe")
@@ -815,6 +913,13 @@ def cmd_install(args):
         if owner:
             raise Fail(f"command {cmd} is already provided by {owner}")
 
+    quota = None
+    if args.max_store_size:
+        size = store.size()
+        if size > args.max_store_size:
+            raise QuotaExceeded(quota_message(size, args.max_store_size, "it is already over the quota"))
+        quota = (size, args.max_store_size)
+
     work = store.mkwork()
     committed = []
     try:
@@ -823,7 +928,7 @@ def cmd_install(args):
         info(f"Installing {name} {version} (checksum from {source})")
         archive = os.path.join(work, "download", filename)
         os.mkdir(os.path.dirname(archive))
-        digest = download(url, archive, expected)
+        digest = download(url, archive, expected, quota)
         payload = os.path.join(work, "payload")
         unpack(recipe, version, archive, work, payload)
         rmtree(os.path.dirname(archive))
@@ -859,6 +964,17 @@ def cmd_install(args):
 
         commands = {cmd: {"argv": argv, "ld_library_path": libdirs, "env": env}
                     for cmd, argv in recipe["commands"].items()}
+
+        if quota:
+            # The payload and new packages are staged inside the store, so this is
+            # (almost exactly) its size once the install is committed.
+            after = store.size()
+            if after > quota[1]:
+                raise QuotaExceeded(
+                    f"installing {name} {version} would bring the shared tools store to {human(after)}, "
+                    f"over its {human(quota[1])} quota (it was {human(quota[0])}); the new version was "
+                    "not kept. Ask the user to free space on the host (`codebox tools prune`, "
+                    "`codebox tools remove NAME@VERSION`) or to raise TOOLS_MAX_SIZE")
 
         # Commit: shared packages first, then the payload, then index and wrappers.
         for (pkg, ver), src in sorted(staged.items()):
@@ -919,9 +1035,7 @@ def cmd_remove(args):
     store.save(index)
     sync_wrappers(store, index)
     rmtree(store.p("pkgs", name, version))
-    pdir = store.p("pkgs", name)
-    if os.path.isdir(pdir) and not os.listdir(pdir):
-        os.rmdir(pdir)
+    rmdir_if_empty(store.p("pkgs", name))
     gc_debs(store, index)
     msg = f"Removed {name} {version}"
     if name in index["tools"]:
@@ -1016,6 +1130,312 @@ def cmd_recipes(args):
         print(f"{r['name']:<{width}}  {version:<10}  {r['description']}{extra}")
 
 
+KNOWN_ARCHES = {"x86_64", "aarch64", "armv7l", "i686", "ppc64le", "s390x", "riscv64"}
+# Variables that change how programs load code or find files: fine for a tool's
+# own wrapper, but worth a reviewer's second look.
+RISKY_ENV = {
+    "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "NODE_OPTIONS", "PERL5OPT", "RUBYOPT",
+    "BASH_ENV", "ENV", "PROMPT_COMMAND", "IFS", "HOME", "SHELL", "TMPDIR", "GIT_SSH_COMMAND",
+    "GIT_CONFIG_GLOBAL", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
+    "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "no_proxy", "NO_PROXY",
+}
+BIDI_CONTROLS = set("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
+def bad_chars(text, allow="\n\t"):
+    """Name the first control or bidirectional-override character in text, or None."""
+    for ch in text:
+        if ch in allow:
+            continue
+        if ord(ch) < 0x20 or 0x7f <= ord(ch) < 0xa0 or ch in BIDI_CONTROLS:
+            return f"U+{ord(ch):04X}"
+    return None
+
+
+def walk_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield k
+            yield from walk_strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from walk_strings(v)
+
+
+def https_url(url, what):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https":
+        raise Fail(f"{what} must be an https:// URL, not {url!r}")
+    if not parsed.hostname or any(c.isspace() for c in url):
+        raise Fail(f"{what} is not a valid URL: {url!r}")
+    if parsed.username or parsed.password:
+        raise Fail(f"{what} must not contain credentials")
+    return parsed
+
+
+def check_recipe(path, name=None, require_checksum=False):
+    """Validate a recipe file strictly, offline; return a summary for review."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        raise Fail(f"cannot read {path}: {e.strerror}")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Fail("the recipe is not valid UTF-8")
+    bad = bad_chars(text, "\n\t\r")
+    if bad:
+        raise Fail(f"the recipe contains a control character ({bad})")
+    try:
+        r = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise Fail(f"invalid TOML: {e}")
+    for s in walk_strings(r):
+        bad = bad_chars(s)
+        if bad:
+            raise Fail(f"a value in the recipe contains a control character ({bad})")
+
+    if name is not None:
+        source = "--name"
+    elif isinstance(r.get("name"), str):
+        name, source = r["name"], "its name field"
+    else:
+        name, source = os.path.basename(path).removesuffix(".toml"), "the file name"
+    if not NAME_RE.fullmatch(name):
+        raise Fail(f"invalid tool name {name!r} (from {source}): use lowercase letters, digits, '.', '_' "
+                   "and '-', starting with a letter or digit, at most 64 characters")
+    r = parse_recipe(r, name, path, f"the name {name!r} given by {source}")
+
+    def invalid(msg):
+        raise Fail(f"invalid recipe {path}: {msg}")
+
+    version = r.get("default_version")
+    if not version:
+        invalid("needs a default_version")
+    if not VERSION_RE.fullmatch(version):
+        invalid(f"invalid default_version {version!r}")
+    for v in r["checksums"]:
+        if not VERSION_RE.fullmatch(v):
+            invalid(f"invalid version {v!r} in [checksums]")
+    for cmd, argv in r["commands"].items():
+        if os.path.isabs(argv[0]) or ".." in argv[0].split("/"):
+            invalid(f"command {cmd} must be a relative path inside the payload, without '..'")
+    for k, v in r["env"].items():
+        for m in re.finditer(r"\{([^{}]*)\}", v):
+            key = m.group(1)
+            if key not in ("prefix", "store") and not (key.startswith("deb:") and key[4:] in r["debs"]):
+                invalid(f"bad placeholder {{{key}}} in [env] {k} (use {{prefix}}, {{store}} or "
+                        "{deb:PKG} for a package in debs)")
+
+    values = placeholders(version)
+    rendered = {k: expand(r[k], values, k)
+                for k in ("url", "checksum_url", "github_tag", "asset", "file_name") if k in r}
+    tag = rendered.get("github_tag", expand("{version}", values, "github_tag"))
+    warnings = []
+    if "url" in r:
+        url, url_source = rendered["url"], "url"
+        purl = https_url(url, "url")
+    else:
+        url = (f"https://github.com/{r['github_release']}/releases/download/"
+               f"{urllib.parse.quote(tag)}/{urllib.parse.quote(rendered['asset'])}")
+        url_source = "github_release"
+        purl = urllib.parse.urlsplit(url)
+    filename = os.path.basename(purl.path)
+    if not filename:
+        invalid(f"cannot tell the file name from {url}")
+    asset = rendered.get("asset", filename)
+    if "file_name" in rendered and ("/" in rendered["file_name"] or rendered["file_name"] in ("", ".", "..")):
+        invalid(f"invalid file_name {rendered['file_name']!r}")
+    if "checksum_url" in rendered:
+        pcs = https_url(rendered["checksum_url"], "checksum_url")
+        if pcs.hostname != purl.hostname:
+            warnings.append(f"the checksum comes from a different host ({pcs.hostname}) than the download "
+                            f"({purl.hostname})")
+
+    sources = []
+    if r["checksums"]:
+        sources.append({"kind": "pinned", "versions": dict(sorted(r["checksums"].items()))})
+    if "checksum_url" in r:
+        sources.append({"kind": "checksum_url", "url": rendered["checksum_url"]})
+    if "github_release" in r:
+        sources.append({"kind": "github_release", "repo": r["github_release"], "tag": tag, "asset": asset})
+    if version in r["checksums"]:
+        checksum = {"kind": "pinned", "sha256": r["checksums"][version].lower()}
+    elif "checksum_url" in r:
+        checksum = {"kind": "checksum_url", "url": rendered["checksum_url"]}
+    elif "github_release" in r:
+        checksum = {"kind": "github_release", "repo": r["github_release"], "tag": tag, "asset": asset}
+    else:
+        checksum = {"kind": "none"}
+    if require_checksum and not recipe_has_checksum(r, version):
+        invalid(f"no checksum source for default_version {version}: add a [checksums] entry, "
+                "checksum_url or github_release")
+
+    host = (purl.hostname or "").lower()
+    github_host = host in ("github.com", "objects.githubusercontent.com") or host.endswith(".github.com")
+    if r["checksums"] and "checksum_url" not in r and "github_release" not in r and not github_host:
+        warnings.append(f"the only checksum is a hash pinned in the recipe and the download is not from "
+                        f"GitHub ({host}); check the hash against the publisher's site")
+    if host == "github.com" and "github_release" in r:
+        parts = purl.path.strip("/").split("/")
+        if len(parts) >= 2 and f"{parts[0]}/{parts[1]}".lower() != r["github_release"].lower():
+            warnings.append(f"github_release {r['github_release']} is not the repository of the download URL "
+                            f"({parts[0]}/{parts[1]})")
+    try:
+        ipaddress.ip_address(host)
+        warnings.append(f"the download URL uses an IP address ({host})")
+    except ValueError:
+        pass
+    for k in sorted(r["env"]):
+        if k.startswith(("LD_", "DYLD_", "GCONV")) or k.endswith("PATH") or k in RISKY_ENV:
+            warnings.append(f"[env] sets {k}, which changes how programs load code or find files")
+    for a in r["arch"]:
+        if a not in KNOWN_ARCHES:
+            warnings.append(f"unknown arch {a!r}")
+    if r["arch"] and machine() not in r["arch"]:
+        warnings.append(f"not installable on this machine ({machine()}): arch is {', '.join(r['arch'])}")
+    if "file_name" in r and r["format"] != "file":
+        warnings.append("file_name is ignored unless format is \"file\"")
+    if r["strip_components"] and r["format"] not in ("tar", "zip"):
+        warnings.append("strip_components is ignored unless format is \"tar\" or \"zip\"")
+    if not r["description"]:
+        warnings.append("no description")
+
+    summary = {
+        "name": name,
+        "description": r["description"],
+        "notes": r["notes"],
+        "default_version": version,
+        "arch": r["arch"],
+        "format": r["format"],
+        "strip_components": r["strip_components"],
+        "url": url,
+        "url_source": url_source,
+        "checksum": checksum,
+        "checksum_sources": sources,
+        "commands": r["commands"],
+        "debs": r["debs"],
+        "env": r["env"],
+        "warnings": warnings,
+    }
+    if r["format"] == "file":
+        summary["file_name"] = rendered.get("file_name", filename)
+    return summary
+
+
+def cmd_check(args):
+    s = check_recipe(args.file, args.name, args.require_recipe_checksum or args.check_require)
+    if args.json:
+        print(json.dumps(s, indent=2))
+        return
+    ck = s["checksum"]
+    ck_text = {"pinned": lambda: f"pinned sha256 {ck['sha256']}",
+               "checksum_url": lambda: f"checksum file {ck['url']}",
+               "github_release": lambda: f"GitHub release digest ({ck['repo']}, tag {ck['tag']}, "
+                                         f"asset {ck['asset']})",
+               "none": lambda: "none (install needs --sha256)"}[ck["kind"]]()
+    print(f"Recipe {s['name']} is valid.")
+    print(f"  description: {s['description']}")
+    if s["notes"]:
+        print(f"  notes:       {s['notes']}")
+    print(f"  version:     {s['default_version']}" + (f" ({', '.join(s['arch'])})" if s["arch"] else ""))
+    print(f"  download:    {s['url']} ({s['format']})")
+    print(f"  checksum:    {ck_text}")
+    for cmd, argv in s["commands"].items():
+        print(f"  command:     {cmd} -> {' '.join(shlex.quote(a) for a in argv)}")
+    if s["debs"]:
+        print(f"  debs:        {' '.join(s['debs'])}")
+    for k, v in s["env"].items():
+        print(f"  env:         {k}={v}")
+    for w in s["warnings"]:
+        print(f"  warning:     {w}")
+
+
+def cmd_prune(args):
+    if args.keep < 0:
+        raise Fail("--keep must be 0 or more")
+    store = Store(args.store)
+    # Keep young .tmp-* entries: report only what is clearly stale.
+    store.lock(clean=False)
+    index = store.load()
+    kept = json.loads(json.dumps(index))
+    seen = set()
+    versions = []
+    for name, tool in sorted(kept["tools"].items()):
+        d = tool.get("default")
+        others = sorted((v for v in tool["versions"] if v != d),
+                        key=lambda v: tool["versions"][v].get("installed_at", ""), reverse=True)
+        for v in others[args.keep:]:
+            del tool["versions"][v]
+            versions.append({"name": name, "version": v,
+                             "bytes": tree_size(store.p("pkgs", name, v), seen)})
+        if not tool["versions"]:
+            del kept["tools"][name]
+        elif d not in tool["versions"]:
+            tool["default"] = max(tool["versions"], key=lambda v: tool["versions"][v].get("installed_at", ""))
+            refresh_tool_summary(tool)
+    # Payload dirs no index entry knows about (left by an interrupted run)
+    orphans = []
+    pkgs = store.p("pkgs")
+    if os.path.isdir(pkgs):
+        for name in sorted(os.listdir(pkgs)):
+            if not os.path.isdir(os.path.join(pkgs, name)):
+                continue
+            for v in sorted(os.listdir(os.path.join(pkgs, name))):
+                if v not in index["tools"].get(name, {}).get("versions", {}):
+                    orphans.append({"name": name, "version": v,
+                                    "bytes": tree_size(store.p("pkgs", name, v), seen)})
+    debs = [{"package": pkg, "version": ver.replace("%3a", ":"), "dir": ver,
+             "bytes": tree_size(store.p("debs", pkg, ver), seen)}
+            for pkg, ver in unused_debs(store, kept)]
+    now = time.time()
+    tmps = []
+    for entry in sorted(os.listdir(store.path)):
+        if entry.startswith(".tmp-"):
+            try:
+                age = now - os.lstat(store.p(entry)).st_mtime
+            except FileNotFoundError:
+                continue
+            if age > 3600:
+                tmps.append({"path": entry, "bytes": tree_size(store.p(entry), seen)})
+    freed = sum(x["bytes"] for x in versions + orphans + debs + tmps)
+
+    if not args.dry_run:
+        if versions:
+            store.save(kept)
+            sync_wrappers(store, kept)
+        for x in versions + orphans:
+            rmtree(store.p("pkgs", x["name"], x["version"]))
+            rmdir_if_empty(store.p("pkgs", x["name"]))
+        for x in debs:
+            rmtree(store.p("debs", x["package"], x["dir"]))
+            rmdir_if_empty(store.p("debs", x["package"]))
+        for x in tmps:
+            rmtree(store.p(x["path"]))
+
+    if args.json:
+        print(json.dumps({"dry_run": args.dry_run, "keep": args.keep, "versions": versions,
+                          "orphans": orphans, "debs": [{k: v for k, v in x.items() if k != "dir"} for x in debs],
+                          "tmp": tmps, "freed_bytes": freed}, indent=2))
+        return
+    verb = "Would remove" if args.dry_run else "Removed"
+    for x in versions:
+        print(f"{verb} {x['name']} {x['version']} ({human(x['bytes'])})")
+    for x in orphans:
+        print(f"{verb} {x['name']} {x['version']}, not in the index ({human(x['bytes'])})")
+    for x in debs:
+        print(f"{verb} Ubuntu package {x['package']} {x['version']} ({human(x['bytes'])})")
+    for x in tmps:
+        print(f"{verb} stale work dir {x['path']} ({human(x['bytes'])})")
+    if not (versions or orphans or debs or tmps):
+        print("Nothing to prune.")
+    else:
+        print(f"{'Would free' if args.dry_run else 'Freed'} {human(freed)}")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tools-installer.py",
                                  description="Manage the codebox shared tools store.")
@@ -1029,7 +1449,22 @@ def main(argv=None):
     p = sub.add_parser("install", help="install NAME[@VERSION]")
     p.add_argument("ref", metavar="NAME[@VERSION]")
     p.add_argument("--sha256", metavar="HASH", help="expected sha256 of the download")
+    p.add_argument("--max-store-size", type=int, default=0, metavar="BYTES",
+                   help="refuse the install if the store would grow beyond BYTES (0: no limit)")
     p.set_defaults(func=cmd_install)
+    p = sub.add_parser("check", help="validate a recipe file without installing anything")
+    p.add_argument("file", metavar="FILE")
+    p.add_argument("--name", help="tool name (default: the recipe's name, else the file name)")
+    p.add_argument("--json", action="store_true", help="print a summary for review as JSON")
+    p.add_argument("--require-recipe-checksum", dest="check_require", action="store_true",
+                   help="the recipe must provide a checksum for its default version")
+    p.set_defaults(func=cmd_check)
+    p = sub.add_parser("prune", help="remove old versions, unused Ubuntu packages and stale work dirs")
+    p.add_argument("--keep", type=int, default=0, metavar="N",
+                   help="also keep each tool's N newest non-default versions (default 0)")
+    p.add_argument("--dry-run", action="store_true", help="only show what would be removed")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_prune)
     p = sub.add_parser("list", help="list installed tools")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_list)

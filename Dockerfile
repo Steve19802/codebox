@@ -311,9 +311,10 @@ RUN chmod 0644 /usr/local/lib/codebox/tools-installer.py \
  && chmod 0644 /opt/codebox/recipes/builtin/*.toml
 
 # ========================================
-# Copy the tools service (lets agents install recipes into the shared store;
-# run by codebox.sh in its own container) and the permission gates for
-# `codebox-tools install`. The gates are consent prompts only; the service is
+# Copy the tools service (lets agents install recipes into the shared store
+# and propose new recipes for the user to approve; run by codebox.sh in its own
+# container) and the permission gates for `codebox-tools install` (proposing
+# installs nothing, so it has no gate). The gates are consent prompts only; the service is
 # the security boundary. Root-owned and read-only.
 #   - OpenCode v2: a managed policy in the system config dir forces an approval
 #     prompt every time (no "Allow always", denied when unattended). Written only
@@ -453,7 +454,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 # docker.bashrc). codebox.sh rebuilds the image when this differs from its
 # CODEBOX_IMAGE_REV.
 # ========================================
-ENV CODEBOX_IMAGE_REV=9
+ENV CODEBOX_IMAGE_REV=10
 
 # ========================================
 # Set OpenCode as the entrypoint

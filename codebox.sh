@@ -53,7 +53,7 @@ read_env_value() {
 
 # Revision of the scripts baked into the image (must match the Dockerfile's
 # CODEBOX_IMAGE_REV); a mismatch triggers a rebuild so changes are picked up.
-CODEBOX_IMAGE_REV=9
+CODEBOX_IMAGE_REV=10
 
 # Lowercase a name and reduce it to a network alias: [a-z0-9-], no leading,
 # trailing or repeated dashes, at most 63 characters.
@@ -426,6 +426,69 @@ TOOLS_SOCKET_CONTAINER_PATH="$TOOLS_SOCKET_CONTAINER_DIR/tools.sock"
 TOOLS_SERVICE_IMAGE=""
 TOOLS_SERVICE_STORE=""
 TOOLS_SERVICE_BUILTIN=""
+TOOLS_SERVICE_MAX_SIZE=""
+# Recipes proposed by agents, queued by the service for review on the host
+TOOLS_PROPOSALS_DIR="$TOOLS_SERVICE_DIR/proposals"
+TOOLS_PROPOSAL_ID_RE='^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$'
+TOOLS_NAME_RE='^[a-z0-9][a-z0-9._-]{0,63}$'
+
+# Print size $1 (<number>[K|M|G|T], binary units, a plain number is bytes) in
+# bytes; fails when it is not a valid size
+_size_to_bytes() {
+    local mult=1 n bytes
+    [[ "$1" =~ ^([1-9][0-9]{0,17})([KMGT]?)$ ]] || return 1
+    n="${BASH_REMATCH[1]}"
+    case "${BASH_REMATCH[2]}" in
+        K) mult=1024 ;;
+        M) mult=$((1024 * 1024)) ;;
+        G) mult=$((1024 * 1024 * 1024)) ;;
+        T) mult=$((1024 * 1024 * 1024 * 1024)) ;;
+    esac
+    bytes=$((n * mult))
+    if [ "$bytes" -le 0 ] || [ $((bytes / mult)) -ne "$n" ]; then
+        return 1
+    fi
+    printf '%s\n' "$bytes"
+}
+
+# Print byte count $1 in a short human form (e.g. 1.5G)
+_human_size() {
+    awk -v b="$1" 'BEGIN {
+        split("B K M G T P", u, " "); i = 1
+        while (b >= 1024 && i < 6) { b /= 1024; i++ }
+        if (i == 1) printf "%dB\n", b
+        else if (b == int(b)) printf "%d%s\n", b, u[i]
+        else printf "%.1f%s\n", b, u[i]
+    }'
+}
+
+# Print quota $1 (bytes, empty = unlimited) for messages
+_tools_quota_label() {
+    if [ -n "$1" ]; then _human_size "$1"; else echo "unlimited"; fi
+}
+
+# Set TOOLS_MAX_SIZE_VALUE (as written) and TOOLS_MAX_SIZE_BYTES (empty =
+# unlimited) from TOOLS_MAX_SIZE. Priority: 1. shell environment, 2. .env
+resolve_tools_max_size() {
+    TOOLS_MAX_SIZE_VALUE="${TOOLS_MAX_SIZE:-}"
+    [ -n "$TOOLS_MAX_SIZE_VALUE" ] || TOOLS_MAX_SIZE_VALUE=$(read_env_value TOOLS_MAX_SIZE)
+    TOOLS_MAX_SIZE_BYTES=""
+    if [ -n "$TOOLS_MAX_SIZE_VALUE" ]; then
+        TOOLS_MAX_SIZE_BYTES=$(_size_to_bytes "$TOOLS_MAX_SIZE_VALUE") \
+            || exit_error "🛑 Error: TOOLS_MAX_SIZE must be empty or <number>[K|M|G|T], e.g. 50G (got: $TOOLS_MAX_SIZE_VALUE)"
+    fi
+}
+
+# Print the disk usage of directory $1 in bytes (empty when unknown)
+_dir_size_bytes() {
+    local out
+    out=$(du -sb "$1" 2>/dev/null | awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1}') || true
+    if [ -z "$out" ]; then
+        # du without -b (macOS)
+        out=$(du -sk "$1" 2>/dev/null | awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1 * 1024}') || true
+    fi
+    [ -z "$out" ] || printf '%s\n' "$out"
+}
 
 # Print the full IDs of agent containers (running or created) using the service
 list_tools_agent_ids() {
@@ -490,20 +553,24 @@ _tools_service_ready() {
 # writing to another store, is replaced when no agent other than container $1
 # uses it. Returns non-zero (after a warning) when this instance cannot use it.
 ensure_tools_service() {
-    local self_id="${1:-}" name="$TOOLS_SERVICE_NAME" info state="" rev store others _
-    info=$(docker container inspect --format '{{.State.Status}}|{{index .Config.Labels "codebox.image_rev"}}|{{index .Config.Labels "codebox.tools_store"}}' "$name" 2>/dev/null || true)
+    local self_id="${1:-}" name="$TOOLS_SERVICE_NAME" info state="" rev="" store="" max="" others _
+    info=$(docker container inspect --format '{{.State.Status}}|{{index .Config.Labels "codebox.image_rev"}}|{{index .Config.Labels "codebox.tools_store"}}|{{index .Config.Labels "codebox.tools_max_size"}}' "$name" 2>/dev/null || true)
     if [ -n "$info" ]; then
-        state="${info%%|*}"
-        rev="${info#*|}"
-        store="${rev#*|}"
-        rev="${rev%%|*}"
+        IFS='|' read -r state rev store max <<< "$info"
+        [ "$max" != "<no value>" ] || max=""
         if [ "$state" != "running" ]; then
             _remove_container_wait "$name" || true
             state=""
-        elif [ "$rev" != "$CODEBOX_IMAGE_REV" ] || [ "$store" != "$TOOLS_SERVICE_STORE" ]; then
+        elif [ "$rev" != "$CODEBOX_IMAGE_REV" ] || [ "$store" != "$TOOLS_SERVICE_STORE" ] \
+            || [ "$max" != "$TOOLS_SERVICE_MAX_SIZE" ]; then
             others=$(list_tools_agent_ids | grep -vxF "${self_id:-<none>}" || true)
             if [ -z "$others" ]; then
-                echo "🔄 Restarting the tools service (image rev ${rev:-none} → $CODEBOX_IMAGE_REV, store ${store:-none} → $TOOLS_SERVICE_STORE)"
+                local why=()
+                [ "$rev" = "$CODEBOX_IMAGE_REV" ] || why+=("image rev ${rev:-none} → $CODEBOX_IMAGE_REV")
+                [ "$store" = "$TOOLS_SERVICE_STORE" ] || why+=("store ${store:-none} → $TOOLS_SERVICE_STORE")
+                [ "$max" = "$TOOLS_SERVICE_MAX_SIZE" ] \
+                    || why+=("quota $(_tools_quota_label "$max") → $(_tools_quota_label "$TOOLS_SERVICE_MAX_SIZE")")
+                echo "🔄 Restarting the tools service ($(IFS=,; echo "${why[*]}" | sed 's/,/, /g'))"
                 docker stop -t 15 "$name" >/dev/null 2>&1 || true
                 _remove_container_wait "$name" || true
                 state=""
@@ -511,9 +578,12 @@ ensure_tools_service() {
                 echo "⚠️  Warning: the tools service writes to $store and is still used by other instances;"
                 echo "    this instance (store: $TOOLS_SERVICE_STORE) cannot install tools until they have all exited."
                 return 1
-            else
+            elif [ "$rev" != "$CODEBOX_IMAGE_REV" ]; then
                 echo "⚠️  Warning: the tools service runs image rev ${rev:-none} (current: $CODEBOX_IMAGE_REV) and is still"
                 echo "    used by other instances; reusing it. It is replaced once they have all exited."
+            else
+                echo "⚠️  Warning: the tools service runs with the quota $(_tools_quota_label "$max") (TOOLS_MAX_SIZE now: $(_tools_quota_label "$TOOLS_SERVICE_MAX_SIZE"))"
+                echo "    and is still used by other instances; reusing it. It is replaced once they have all exited."
             fi
         fi
     fi
@@ -522,10 +592,11 @@ ensure_tools_service() {
         # A socket left by a service that did not exit cleanly (unless a
         # concurrent launch has just started a new one)
         docker container inspect "$name" >/dev/null 2>&1 || rm -f "$TOOLS_SERVICE_DIR/run/tools.sock"
-        local proxy_args=() var
+        local proxy_args=() quota_args=() var
         for var in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY GITHUB_TOKEN; do
             [ -n "${!var:-}" ] && proxy_args+=(-e "$var")
         done
+        [ -z "$TOOLS_SERVICE_MAX_SIZE" ] || quota_args=(--max-store-size "$TOOLS_SERVICE_MAX_SIZE")
         if ! docker run -d --rm \
                 --name "$name" \
                 --init \
@@ -533,6 +604,7 @@ ensure_tools_service() {
                 --label "codebox.image_rev=$CODEBOX_IMAGE_REV" \
                 --label "codebox.tools_store=$TOOLS_SERVICE_STORE" \
                 --label "codebox.tools_platform=$(basename "$TOOLS_SERVICE_STORE")" \
+                --label "codebox.tools_max_size=$TOOLS_SERVICE_MAX_SIZE" \
                 --user "$(id -u):$(id -g)" \
                 --cap-drop ALL \
                 --security-opt no-new-privileges \
@@ -544,14 +616,17 @@ ensure_tools_service() {
                 -v "$TOOLS_SERVICE_DIR/run:$TOOLS_SOCKET_CONTAINER_DIR" \
                 -v "$TOOLS_SERVICE_DIR/tokens:/tokens:ro" \
                 -v "$TOOLS_SERVICE_DIR/audit:/audit" \
+                -v "$TOOLS_PROPOSALS_DIR:/proposals" \
                 "${proxy_args[@]}" \
                 --entrypoint python3 \
                 "$TOOLS_SERVICE_IMAGE" /usr/local/lib/codebox/tools-service.py \
                 --socket "$TOOLS_SOCKET_CONTAINER_PATH" \
                 --tokens /tokens \
                 --audit /audit \
+                --proposals /proposals \
                 --store "$TOOLS_CONTAINER_DIR" \
-                --recipes /opt/codebox/recipes/builtin:/opt/codebox/recipes/user >/dev/null; then
+                --recipes /opt/codebox/recipes/builtin:/opt/codebox/recipes/user \
+                "${quota_args[@]}" >/dev/null; then
             # A concurrent launch may have started it first
             if [ "$(docker container inspect --format '{{.State.Status}}' "$name" 2>/dev/null || true)" != "running" ]; then
                 echo "⚠️  Warning: could not start the tools service; agents cannot install tools in this session"
@@ -575,22 +650,35 @@ tools_service_command() {
     local sub="${1:-}" name="$TOOLS_SERVICE_NAME"
     case "$sub" in
         status)
-            local info agents
+            local info agents status rev store max quota pending
             info=$(docker ps -a --filter "name=^${name}\$" \
-                --format '{{.Status}}|{{.Label "codebox.image_rev"}}|{{.Label "codebox.tools_store"}}' 2>/dev/null | head -n1 || true)
+                --format '{{.Status}}|{{.Label "codebox.image_rev"}}|{{.Label "codebox.tools_store"}}|{{.Label "codebox.tools_max_size"}}' 2>/dev/null | head -n1 || true)
             agents=$(docker ps -a --filter label=codebox.tools_key \
                 --filter status=running --filter status=created \
                 --format '{{.Names}}\t{{.Status}}' 2>/dev/null || true)
+            resolve_tools_max_size
+            quota="unlimited"
+            [ -z "$TOOLS_MAX_SIZE_BYTES" ] || quota="$TOOLS_MAX_SIZE_VALUE ($TOOLS_MAX_SIZE_BYTES bytes)"
             if [ -n "$info" ]; then
-                echo "Tools service: $name (${info%%|*})"
-                info="${info#*|}"
-                echo "  Image rev: ${info%%|*}"
-                echo "  Store:     ${info#*|}"
+                IFS='|' read -r status rev store max <<< "$info"
+                [ "$max" != "<no value>" ] || max=""
+                echo "Tools service: $name ($status)"
+                echo "  Image rev: $rev"
+                echo "  Store:     $store"
+                if [ "$max" = "$TOOLS_MAX_SIZE_BYTES" ]; then
+                    echo "  Quota:     $quota (TOOLS_MAX_SIZE, agent installs)"
+                else
+                    [ -z "$max" ] || max="$(_human_size "$max") ($max bytes)"
+                    echo "  Quota:     ${max:-unlimited} (TOOLS_MAX_SIZE now: $quota; applied when the service restarts)"
+                fi
             else
                 echo "Tools service: not running"
+                echo "  Quota:     $quota (TOOLS_MAX_SIZE, agent installs)"
             fi
             echo "  Socket:    $TOOLS_SERVICE_DIR/run/tools.sock (agents: $TOOLS_SOCKET_CONTAINER_PATH)"
             echo "  Audit:     $TOOLS_SERVICE_DIR/audit"
+            pending=$(_tools_proposal_ids | grep -c . || true)
+            echo "  Proposals: $pending pending (codebox tools proposals)"
             if [ -n "$agents" ]; then
                 echo "  Instances using it: $(grep -c . <<< "$agents")"
                 awk -F'\t' '{ printf "    %-28s %s\n", $1, $2 }' <<< "$agents"
@@ -661,22 +749,572 @@ tools_audit_command() {
     fi
 }
 
-# codebox tools install|list|recipes|remove|default|path
-# Runs the installer in a short-lived container from the codebox image, with
-# the store mounted read-write at the path agents see it (read-only) at.
+# Append a host action to the tools audit log (same format as the service):
+# action $1, tool name $2, status $3 (ok|error), seconds $4, error $5,
+# proposal ID $6 (empty values are written as null). Never fails the caller.
+_tools_audit_host() {
+    local dir="$TOOLS_SERVICE_DIR/audit" file v fields=() line
+    for v in "$2" "$5" "$6"; do
+        if [ -n "$v" ]; then fields+=("$(_json_string "$v")"); else fields+=(null); fi
+    done
+    printf -v line '{"time": "%s", "instance": "host", "workspace": null, "action": %s, "name": %s, "version": null, "status": %s, "seconds": %s, "error": %s, "id": %s}' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(_json_string "$1")" "${fields[0]}" "$(_json_string "$3")" "${4:-0}" "${fields[1]}" "${fields[2]}"
+    file="$dir/$(date -u +%Y-%m).jsonl"
+    if mkdir -p "$dir" 2>/dev/null && chmod 700 "$TOOLS_SERVICE_DIR" "$dir" 2>/dev/null \
+        && ( umask 077 && printf '%s\n' "$line" >> "$file" ) 2>/dev/null && chmod 600 "$file" 2>/dev/null; then
+        return 0
+    fi
+    echo "⚠️  Warning: could not write the audit log $file" >&2
+    return 0
+}
+
+# Replace terminal control characters (C0 except tab and newline, DEL, C1)
+# with '?', for text that comes from agents
+_terminal_safe() {
+    LC_ALL=C sed -e "s/$(printf '\302')[$(printf '\200')-$(printf '\237')]/?/g" \
+        | LC_ALL=C tr '\000-\010\013-\037\177' '?'
+}
+
+# Helpers reading proposal metadata without jq: python3 <mode> ARGS
+# (list FILE..., json FILE..., get KEY FILE, meta FILE, summary < JSON)
+_TOOLS_PY='
+import json, sys
+
+def text(v):
+    if v is None or v == "":
+        return "-"
+    if isinstance(v, (dict, list)):
+        return json.dumps(v)
+    return str(v)
+
+def items(v):
+    if v is None:
+        return []
+    if isinstance(v, list):
+        return [text(x) for x in v]
+    if isinstance(v, dict):
+        return ["%s=%s" % (k, text(x)) for k, x in v.items()]
+    return [text(v)]
+
+def one_line(v, width=0):
+    s = " ".join(text(v).split()) or "-"
+    return s[:width - 3] + "..." if width and len(s) > width else s
+
+def load(path):
+    try:
+        with open(path) as f:
+            m = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return m if isinstance(m, dict) else None
+
+mode, args = sys.argv[1], sys.argv[2:]
+if mode == "list":
+    for path in args:
+        m = load(path)
+        if m is None:
+            continue
+        s = m.get("summary") if isinstance(m.get("summary"), dict) else {}
+        print("\t".join([one_line(m.get("id")), one_line(m.get("time")), one_line(m.get("instance")),
+                         one_line(m.get("name")), str(len(s.get("warnings") or [])),
+                         one_line(m.get("message"), 60)]))
+elif mode == "json":
+    for path in args:
+        m = load(path)
+        if m is not None:
+            print(json.dumps(m, separators=(",", ":")))
+elif mode == "get":
+    m = load(args[1]) or {}
+    v = m.get(args[0])
+    print("" if v is None else text(v))
+elif mode == "meta":
+    m = load(args[0]) or {}
+    msg = text(m.get("message")).replace("\n", "\n             ")
+    print("  Tool:      " + text(m.get("name")))
+    print("  From:      %s (workspace %s)" % (text(m.get("instance")), text(m.get("workspace"))))
+    print("  Time:      " + text(m.get("time")))
+    print("  SHA-256:   " + text(m.get("sha256")))
+    print("  Message:   " + msg)
+elif mode == "summary":
+    try:
+        d = json.load(sys.stdin)
+    except ValueError:
+        d = None
+    s = d.get("summary") if isinstance(d, dict) and isinstance(d.get("summary"), dict) else d
+    if not isinstance(s, dict):
+        print("  (no summary)")
+        sys.exit(0)
+    c = s.get("checksum")
+    if isinstance(c, dict):
+        extra = ", ".join("%s %s" % (k, text(x)) for k, x in c.items() if k != "kind")
+        c = text(c.get("kind")) + (" (%s)" % extra if extra else "")
+    elif c is None:
+        c = "none"
+    cmds = s.get("commands")
+    if isinstance(cmds, dict):
+        cmds = ["%s -> %s" % (k, " ".join(map(text, x)) if isinstance(x, list) else text(x)) for k, x in cmds.items()]
+    url = text(s.get("url"))
+    if s.get("url_source") not in (None, "", "url"):
+        url += " (from %s)" % text(s.get("url_source"))
+    print("  Tool:            " + text(s.get("name")))
+    print("  Description:     " + text(s.get("description")))
+    print("  Default version: " + text(s.get("default_version")))
+    print("  Architectures:   " + (", ".join(items(s.get("arch"))) or "-"))
+    print("  Format:          " + text(s.get("format")))
+    print("  Download URL:    " + url)
+    print("  Checksum:        " + text(c))
+    print("  Commands:        " + ("\n                   ".join(items(cmds)) or "none"))
+    print("  Ubuntu packages: " + (", ".join(items(s.get("debs"))) or "none"))
+    env = items(s.get("env"))
+    print("  Environment:     " + ("\n                   ".join(env) or "none"))
+    print("  Notes:           " + text(s.get("notes")))
+    w = items(s.get("warnings"))
+    if w:
+        print("  WARNINGS (%d):" % len(w))
+        for x in w:
+            print("    \u26a0\ufe0f  " + x)
+    else:
+        print("  Warnings:        none")
+'
+
+# jq definitions matching the python helpers above
+_TOOLS_JQ_DEFS='
+def text: if . == null or . == "" then "-" elif type == "array" or type == "object" then tojson else tostring end;
+def items: if . == null then [] elif type == "array" then map(text) elif type == "object" then to_entries | map("\(.key)=\(.value | text)") else [text] end;
+def joined(none): items | if length == 0 then none else join(", ") end;
+def one_line(w): text | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "") | if . == "" then "-" elif w > 0 and length > w then .[:w - 3] + "..." else . end;
+'
+_TOOLS_JQ_SUMMARY='
+(if type == "object" and (.summary | type) == "object" then .summary else . end) as $s
+| if ($s | type) != "object" then "  (no summary)" else
+  "  Tool:            \($s.name | text)",
+  "  Description:     \($s.description | text)",
+  "  Default version: \($s.default_version | text)",
+  "  Architectures:   \($s.arch | joined("-"))",
+  "  Format:          \($s.format | text)",
+  "  Download URL:    \($s.url | text)\(if ($s.url_source // "url") != "url" then " (from \($s.url_source | text))" else "" end)",
+  "  Checksum:        \($s.checksum | if type == "object" then (.kind | text) + (to_entries | map(select(.key != "kind") | "\(.key) \(.value | text)") | if length > 0 then " (\(join(", ")))" else "" end) elif . == null then "none" else text end)",
+  "  Commands:        \($s.commands | if type == "object" then to_entries | map("\(.key) -> \(.value | if type == "array" then map(text) | join(" ") else text end)") else items end | if length == 0 then "none" else join("\n                   ") end)",
+  "  Ubuntu packages: \($s.debs | joined("none"))",
+  "  Environment:     \($s.env | items | if length == 0 then "none" else join("\n                   ") end)",
+  "  Notes:           \($s.notes | text)",
+  ($s.warnings | items | if length == 0 then "  Warnings:        none" else "  WARNINGS (\(length)):", (.[] | "    ⚠️  \(.)") end)
+  end
+'
+
+# Print the IDs of the pending proposals, newest first
+_tools_proposal_ids() {
+    local entry id
+    [ -d "$TOOLS_PROPOSALS_DIR" ] || return 0
+    for entry in "$TOOLS_PROPOSALS_DIR"/*; do
+        id="${entry##*/}"
+        [[ "$id" =~ $TOOLS_PROPOSAL_ID_RE ]] || continue
+        if [ -d "$entry" ] && [ ! -L "$entry" ] && [ -f "$entry/meta.json" ]; then
+            printf '%s\n' "$id"
+        fi
+    done | sort -r
+    return 0
+}
+
+# Print the JSON field $1 (a string) of file $2: jq, python3, or a plain
+# match of the first "key": "value" (only for values validated afterwards)
+_tools_meta_get() {
+    if command -v jq >/dev/null 2>&1; then
+        jq -r --arg k "$1" '.[$k] // empty | tostring' "$2" 2>/dev/null || true
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -I -c "$_TOOLS_PY" get "$1" "$2" 2>/dev/null || true
+    else
+        grep -o "\"$1\": *\"[^\"]*\"" "$2" 2>/dev/null | head -n1 | sed -e 's/^[^:]*: *"//' -e 's/"$//' || true
+    fi
+}
+
+# Set PROPOSAL_DIR and PROPOSAL_NAME for proposal ID $1, or exit with an error
+_tools_load_proposal() {
+    local id="$1"
+    [[ "$id" =~ $TOOLS_PROPOSAL_ID_RE ]] \
+        || exit_error "🛑 Error: invalid proposal ID '$id' (see codebox tools proposals)"
+    PROPOSAL_DIR="$TOOLS_PROPOSALS_DIR/$id"
+    if [ ! -d "$PROPOSAL_DIR" ] || [ -L "$PROPOSAL_DIR" ]; then
+        exit_error "🛑 Error: no pending proposal '$id' (see codebox tools proposals)"
+    fi
+    local f
+    for f in meta.json recipe.toml; do
+        if [ ! -f "$PROPOSAL_DIR/$f" ] || [ -L "$PROPOSAL_DIR/$f" ]; then
+            exit_error "🛑 Error: proposal '$id' is incomplete ($f missing); remove it with codebox tools reject $id"
+        fi
+    done
+    PROPOSAL_NAME=$(_tools_meta_get name "$PROPOSAL_DIR/meta.json")
+    [[ "$PROPOSAL_NAME" =~ $TOOLS_NAME_RE ]] \
+        || exit_error "🛑 Error: proposal '$id' has an invalid tool name; remove it with codebox tools reject $id"
+}
+
+# Render the review summary in the JSON on stdin (a summary, or installer
+# output carrying one)
+_tools_render_summary() {
+    if command -v jq >/dev/null 2>&1; then
+        jq -r "$_TOOLS_JQ_DEFS$_TOOLS_JQ_SUMMARY" 2>/dev/null || echo "  (summary unreadable)"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -I -c "$_TOOLS_PY" summary 2>/dev/null || echo "  (summary unreadable)"
+    else
+        echo "  (install jq or python3 for a formatted summary; raw JSON follows)"
+        sed -e 's/^/  /'
+        echo ""
+    fi | _terminal_safe
+}
+
+# Re-validate recipe file $1 (a host path) as tool $2 with the installer, in a
+# container without network. Sets CHECK_STATUS (exit status, or "unavailable"
+# with the reason in CHECK_OUTPUT), CHECK_OUTPUT (stdout) and CHECK_ERRORS.
+_tools_check_recipe() {
+    local file="$1" name="$2" errfile
+    CHECK_OUTPUT=""
+    CHECK_ERRORS=""
+    if ! _tools_image_check; then
+        CHECK_STATUS="unavailable"
+        CHECK_OUTPUT="$TOOLS_IMAGE_ERROR"
+        return 0
+    fi
+    errfile=$(mktemp "${TMPDIR:-/tmp}/codebox-check.XXXXXX")
+    CHECK_STATUS=0
+    CHECK_OUTPUT=$(_tools_installer --ro --mount "$(dirname "$file"):/proposal" -- \
+        check "/proposal/$(basename "$file")" --name "$name" --json --require-recipe-checksum 2>"$errfile") \
+        || CHECK_STATUS=$?
+    CHECK_ERRORS=$(cat "$errfile")
+    rm -f "$errfile"
+}
+
+# Print the errors of a failed check (from its JSON output, else stderr)
+_tools_print_check_errors() {
+    local errors=""
+    if command -v jq >/dev/null 2>&1; then
+        errors=$(printf '%s' "$CHECK_OUTPUT" | jq -r '(.errors // .error // empty) | if type == "array" then .[] else . end | tostring' 2>/dev/null || true)
+    fi
+    [ -n "$errors" ] || errors="$CHECK_ERRORS"
+    [ -n "$errors" ] || errors="$CHECK_OUTPUT"
+    printf '%s\n' "${errors:-(no details; installer exit status $CHECK_STATUS)}" | sed -e 's/^/    /' | _terminal_safe
+}
+
+# codebox tools proposals [--json]
+tools_proposals_command() {
+    local json=false ids id files=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) json=true; shift ;;
+            *) exit_error "🛑 Error: unknown option for 'codebox tools proposals': $1" ;;
+        esac
+    done
+    ids=$(_tools_proposal_ids)
+    if [ -z "$ids" ]; then
+        [ "$json" = true ] || echo "No pending proposals (agents propose recipes with codebox-tools propose FILE)."
+        return 0
+    fi
+    while IFS= read -r id; do
+        files+=("$TOOLS_PROPOSALS_DIR/$id/meta.json")
+    done <<< "$ids"
+    if [ "$json" = true ]; then
+        if command -v jq >/dev/null 2>&1; then
+            for id in "${files[@]}"; do jq -c . "$id" 2>/dev/null || true; done
+        elif command -v python3 >/dev/null 2>&1; then
+            python3 -I -c "$_TOOLS_PY" json "${files[@]}"
+        else
+            for id in "${files[@]}"; do tr -d '\n' < "$id"; echo; done
+        fi
+        return 0
+    fi
+    {
+        printf 'ID\tTIME\tINSTANCE\tNAME\tWARNINGS\tMESSAGE\n'
+        if command -v jq >/dev/null 2>&1; then
+            for id in "${files[@]}"; do
+                jq -r "$_TOOLS_JQ_DEFS"'[(.id | one_line(0)), (.time | one_line(0)), (.instance | one_line(0)), (.name | one_line(0)), ((.summary.warnings // []) | length | tostring), (.message | one_line(60))] | @tsv' "$id" 2>/dev/null || true
+            done
+        elif command -v python3 >/dev/null 2>&1; then
+            python3 -I -c "$_TOOLS_PY" list "${files[@]}"
+        else
+            for id in "${files[@]}"; do
+                printf '%s\t-\t%s\t%s\t?\t(install jq or python3 for details)\n' "$(basename "$(dirname "$id")")" \
+                    "$(_tools_meta_get instance "$id" | tr -d '\t')" "$(_tools_meta_get name "$id" | tr -d '\t')"
+            done
+        fi
+    } | _terminal_safe | if command -v column >/dev/null 2>&1; then column -t -s $'\t'; else cat; fi
+    echo ""
+    echo "Review one with: codebox tools show ID, then codebox tools approve ID or codebox tools reject ID"
+}
+
+# codebox tools show ID
+tools_show_command() {
+    [ $# -eq 1 ] || exit_error "🛑 Error: usage: codebox tools show ID"
+    local id="$1" PROPOSAL_DIR PROPOSAL_NAME CHECK_STATUS CHECK_OUTPUT CHECK_ERRORS
+    _tools_load_proposal "$id"
+    echo "Proposal $id"
+    if command -v jq >/dev/null 2>&1; then
+        jq -r "$_TOOLS_JQ_DEFS"'"  Tool:      \(.name | text)",
+            "  From:      \(.instance | text) (workspace \(.workspace | text))",
+            "  Time:      \(.time | text)",
+            "  SHA-256:   \(.sha256 | text)",
+            "  Message:   \(.message | text | gsub("\n"; "\n             "))"' "$PROPOSAL_DIR/meta.json" 2>/dev/null \
+            || echo "  (meta.json unreadable)"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -I -c "$_TOOLS_PY" meta "$PROPOSAL_DIR/meta.json"
+    else
+        sed -e 's/^/  /' "$PROPOSAL_DIR/meta.json"
+        echo ""
+    fi | _terminal_safe
+    echo ""
+
+    _tools_check_recipe "$PROPOSAL_DIR/recipe.toml" "$PROPOSAL_NAME"
+    if [ "$CHECK_STATUS" = "unavailable" ]; then
+        echo "⚠️  Could not re-validate the recipe with the installer:"
+        printf '%s\n' "$CHECK_OUTPUT" | sed -e 's/^🛑 Error: //' -e 's/^ *//' -e 's/^/    /'
+        echo ""
+        echo "Review summary (stored by the service when it was proposed)"
+        _tools_render_summary < "$PROPOSAL_DIR/meta.json"
+    elif [ "$CHECK_STATUS" -eq 0 ]; then
+        echo "Review summary (re-validated now by the installer: ✅ valid)"
+        printf '%s' "$CHECK_OUTPUT" | _tools_render_summary
+    else
+        echo "🛑 The installer now REJECTS this recipe (approve will refuse it):"
+        _tools_print_check_errors
+        echo ""
+        echo "Review summary (stored by the service when it was proposed)"
+        _tools_render_summary < "$PROPOSAL_DIR/meta.json"
+    fi
+    echo ""
+
+    echo "----- recipe.toml -----"
+    _terminal_safe < "$PROPOSAL_DIR/recipe.toml"
+    echo "-----------------------"
+
+    local user="$TOOLS_ROOT/recipes/$PROPOSAL_NAME.toml" builtin="$OPENCODE_DOCKER_DIR/tools/recipes/$PROPOSAL_NAME.toml" against=""
+    if [ -f "$user" ]; then
+        against="$user"
+        echo ""
+        echo "Diff against your recipe $user (approve needs --force to replace it):"
+        [ ! -f "$builtin" ] || echo "(a built-in recipe '$PROPOSAL_NAME' exists too; yours overrides it)"
+    elif [ -f "$builtin" ]; then
+        against="$builtin"
+        echo ""
+        echo "Diff against the built-in recipe $builtin (approving overrides it):"
+    fi
+    if [ -n "$against" ]; then
+        diff -u -L "current: $against" -L "proposal: $id" "$against" "$PROPOSAL_DIR/recipe.toml" | _terminal_safe || true
+    fi
+}
+
+# codebox tools approve ID [--force]
+tools_approve_command() {
+    local id="" force=false
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --force) force=true; shift ;;
+            -*) exit_error "🛑 Error: unknown option for 'codebox tools approve': $1" ;;
+            *) [ -z "$id" ] || exit_error "🛑 Error: usage: codebox tools approve ID [--force]"; id="$1"; shift ;;
+        esac
+    done
+    [ -n "$id" ] || exit_error "🛑 Error: usage: codebox tools approve ID [--force]"
+    local PROPOSAL_DIR PROPOSAL_NAME CHECK_STATUS CHECK_OUTPUT CHECK_ERRORS
+    _tools_load_proposal "$id"
+    local name="$PROPOSAL_NAME" recipes="$TOOLS_ROOT/recipes"
+    local target="$recipes/$name.toml" builtin="$OPENCODE_DOCKER_DIR/tools/recipes/$name.toml"
+    if [ -e "$target" ] && [ "$force" != true ]; then
+        exit_error "🛑 Error: you already have a recipe '$name' ($target).
+   See the differences with: codebox tools show $id
+   Replace it with: codebox tools approve $id --force"
+    fi
+
+    # Validate the copy that gets installed, so later edits cannot slip in
+    mkdir -p "$recipes"
+    local tmpdir
+    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/codebox-approve.XXXXXX")
+    if ! cp "$PROPOSAL_DIR/recipe.toml" "$tmpdir/recipe.toml"; then
+        rm -rf "$tmpdir"
+        exit_error "🛑 Error: could not read $PROPOSAL_DIR/recipe.toml"
+    fi
+    chmod 755 "$tmpdir"
+    chmod 644 "$tmpdir/recipe.toml"
+    _tools_check_recipe "$tmpdir/recipe.toml" "$name"
+    if [ "$CHECK_STATUS" = "unavailable" ]; then
+        rm -rf "$tmpdir"
+        exit_error "🛑 Error: cannot validate the proposal before approving it:
+   ${CHECK_OUTPUT#🛑 Error: }"
+    elif [ "$CHECK_STATUS" -ne 0 ]; then
+        echo "🛑 The installer rejects this recipe:" >&2
+        _tools_print_check_errors >&2
+        rm -rf "$tmpdir"
+        _tools_audit_host approve "$name" error 0 "recipe failed validation" "$id"
+        exit_error "🛑 Error: proposal '$id' was not approved (it stays pending; reject it with codebox tools reject $id)"
+    fi
+
+    local tmp="$recipes/.tmp-approve-$name.$$"
+    if ! cp "$tmpdir/recipe.toml" "$tmp" || ! chmod 644 "$tmp" || ! mv -f "$tmp" "$target"; then
+        rm -f "$tmp"
+        rm -rf "$tmpdir"
+        _tools_audit_host approve "$name" error 0 "could not write $target" "$id"
+        exit_error "🛑 Error: could not write $target"
+    fi
+    rm -rf "$tmpdir"
+    rm -rf "${PROPOSAL_DIR:?}"
+    _tools_audit_host approve "$name" ok 0 "" "$id"
+    echo "✅ Approved: recipe '$name' saved as $target"
+    if [ -f "$builtin" ]; then
+        echo "⚠️  It overrides the built-in recipe '$name' ($builtin)."
+    fi
+    echo "Next: install it from the agent (codebox-tools install $name) or here (codebox tools install $name)."
+}
+
+# codebox tools reject ID
+tools_reject_command() {
+    [ $# -eq 1 ] || exit_error "🛑 Error: usage: codebox tools reject ID"
+    local id="$1" name=""
+    [[ "$id" =~ $TOOLS_PROPOSAL_ID_RE ]] \
+        || exit_error "🛑 Error: invalid proposal ID '$id' (see codebox tools proposals)"
+    local dir="$TOOLS_PROPOSALS_DIR/$id"
+    if [ ! -d "$dir" ] || [ -L "$dir" ]; then
+        exit_error "🛑 Error: no pending proposal '$id' (see codebox tools proposals)"
+    fi
+    [ ! -f "$dir/meta.json" ] || name=$(_tools_meta_get name "$dir/meta.json")
+    [[ "$name" =~ $TOOLS_NAME_RE ]] || name=""
+    rm -rf "${dir:?}"
+    _tools_audit_host reject "$name" ok 0 "" "$id"
+    echo "🗑️  Rejected proposal $id${name:+ ($name)}"
+}
+
+# codebox tools prune [--keep N] [--dry-run] [--yes]
+tools_prune_command() {
+    local keep_args=() dry_run=false yes=false
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --keep)
+                [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]] || exit_error "🛑 Error: --keep requires a number"
+                keep_args=(--keep "$2"); shift 2 ;;
+            --dry-run) dry_run=true; shift ;;
+            -y|--yes) yes=true; shift ;;
+            *) exit_error "🛑 Error: unknown option for 'codebox tools prune': $1" ;;
+        esac
+    done
+    _tools_image_check || exit_error "$TOOLS_IMAGE_ERROR"
+    local status=0
+    _tools_installer -- prune "${keep_args[@]}" --dry-run || status=$?
+    [ "$status" -eq 0 ] || exit "$status"
+    [ "$dry_run" = false ] || return 0
+    if [ "$yes" != true ]; then
+        if [ ! -t 0 ]; then
+            exit_error "🛑 Error: not pruning without confirmation; rerun with --yes"
+        fi
+        local answer=""
+        read -r -p "Remove these? [y/N] " answer || answer=""
+        case "$answer" in
+            y|Y|yes|YES) ;;
+            *) echo "Nothing removed."; return 0 ;;
+        esac
+    fi
+    local start=$SECONDS
+    _tools_installer --tty -- prune "${keep_args[@]}" || status=$?
+    if [ "$status" -eq 0 ]; then
+        _tools_audit_host prune "" ok "$((SECONDS - start))" "" ""
+    else
+        _tools_audit_host prune "" error "$((SECONDS - start))" "installer exit status $status" ""
+        exit "$status"
+    fi
+}
+
+TOOLS_IMAGE=""
+TOOLS_IMAGE_ERROR=""
+
+# Set TOOLS_IMAGE (the image of a normal launch; ENABLE_DOCKER selects the
+# variant) and TOOLS_STORE_DIR. Unless $1 is "any-rev", the image must also
+# be current and the built-in recipes present; the store and recipe
+# directories are then created. On failure, sets TOOLS_IMAGE_ERROR and
+# returns non-zero.
+_tools_image_check() {
+    local enable_docker="${ENABLE_DOCKER:-}" image_env image_uid image_gid image_rev
+    [ -n "$enable_docker" ] || enable_docker=$(read_env_value ENABLE_DOCKER)
+    TOOLS_IMAGE="opencode-dev:latest"
+    [ "$enable_docker" != "true" ] || TOOLS_IMAGE="opencode-dev:docker"
+    image_env=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$TOOLS_IMAGE" 2>/dev/null || true)
+    if [ -z "$image_env" ]; then
+        TOOLS_IMAGE_ERROR="🛑 Error: the codebox image '$TOOLS_IMAGE' does not exist yet.
+   Run codebox once (in any project) to build it, then retry."
+        return 1
+    fi
+    if ! resolve_tools_store "$TOOLS_IMAGE"; then
+        TOOLS_IMAGE_ERROR="🛑 Error: could not read the Ubuntu release and architecture of the image '$TOOLS_IMAGE'"
+        return 1
+    fi
+    [ "${1:-}" != "any-rev" ] || return 0
+
+    image_uid=$(printf '%s\n' "$image_env" | awk -F= '$1=="UID"{print $2; exit}')
+    image_gid=$(printf '%s\n' "$image_env" | awk -F= '$1=="GID"{print $2; exit}')
+    image_rev=$(printf '%s\n' "$image_env" | awk -F= '$1=="CODEBOX_IMAGE_REV"{print $2; exit}')
+    if [ "$image_rev" != "$CODEBOX_IMAGE_REV" ] || [ "$image_uid" != "$(id -u)" ] || [ "$image_gid" != "$(id -g)" ]; then
+        TOOLS_IMAGE_ERROR="🛑 Error: the codebox image '$TOOLS_IMAGE' is outdated (image rev: ${image_rev:-none}, current: $CODEBOX_IMAGE_REV;
+   UID/GID: ${image_uid:-none}/${image_gid:-none}, current: $(id -u)/$(id -g)).
+   Run codebox once (in any project) to rebuild it, then retry."
+        return 1
+    fi
+    if [ ! -d "$OPENCODE_DOCKER_DIR/tools/recipes" ]; then
+        TOOLS_IMAGE_ERROR="🛑 Error: built-in recipes not found at $OPENCODE_DOCKER_DIR/tools/recipes"
+        return 1
+    fi
+    if ! mkdir -p "$TOOLS_STORE_DIR" "$TOOLS_ROOT/recipes"; then
+        TOOLS_IMAGE_ERROR="🛑 Error: could not create $TOOLS_STORE_DIR"
+        return 1
+    fi
+}
+
+# Run the installer with the arguments after "--" in a short-lived container
+# from TOOLS_IMAGE (see _tools_image_check), as the user with no capabilities.
+# Options: --tty (interactive when on a terminal), --ro (store read-only, no
+# network), --mount SRC:DST (extra read-only mount).
+_tools_installer() {
+    local run_args=(--rm --init) store_mode="" var
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --tty)
+                if [ -t 0 ] && [ -t 1 ]; then
+                    run_args+=(-it -e TERM="${TERM:-xterm}")
+                fi
+                shift ;;
+            --ro) store_mode=":ro"; run_args+=(--network none); shift ;;
+            --mount) run_args+=(-v "$2:ro"); shift 2 ;;
+            --) shift; break ;;
+            *) exit_error "🛑 Error: _tools_installer: unknown option $1" ;;
+        esac
+    done
+    if [ -z "$store_mode" ]; then
+        for var in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY GITHUB_TOKEN; do
+            [ -n "${!var:-}" ] && run_args+=(-e "$var")
+        done
+    fi
+    docker run "${run_args[@]}" \
+        --user "$(id -u):$(id -g)" \
+        --cap-drop ALL \
+        --security-opt no-new-privileges \
+        -v "$TOOLS_STORE_DIR:$TOOLS_CONTAINER_DIR$store_mode" \
+        -v "$OPENCODE_DOCKER_DIR/tools/recipes:/opt/codebox/recipes/builtin:ro" \
+        -v "$TOOLS_ROOT/recipes:/opt/codebox/recipes/user:ro" \
+        --entrypoint python3 \
+        "$TOOLS_IMAGE" /usr/local/lib/codebox/tools-installer.py \
+        --store "$TOOLS_CONTAINER_DIR" \
+        --recipes /opt/codebox/recipes/builtin:/opt/codebox/recipes/user \
+        "$@"
+}
+
+# codebox tools install|list|recipes|remove|default|path|proposals|show|
+# approve|reject|prune|service|audit
+# Installer commands run in a short-lived container from the codebox image,
+# with the store mounted read-write at the path agents see it (read-only) at.
 tools_command() {
     local sub="${1:-}"
     [ $# -gt 0 ] && shift
     case "$sub" in
         install|list|recipes|remove|default|path) ;;
-        service)
-            tools_service_command "$@"
-            return 0
-            ;;
-        audit)
-            tools_audit_command "$@"
-            return 0
-            ;;
+        service) tools_service_command "$@"; return 0 ;;
+        audit) tools_audit_command "$@"; return 0 ;;
+        proposals) tools_proposals_command "$@"; return 0 ;;
+        show) tools_show_command "$@"; return 0 ;;
+        approve) tools_approve_command "$@"; return 0 ;;
+        reject) tools_reject_command "$@"; return 0 ;;
+        prune) tools_prune_command "$@"; return 0 ;;
         ""|-h|--help|help)
             echo "Usage: codebox tools recipes [--json]                List the recipes that can be installed"
             echo "       codebox tools install NAME[@VERSION] [--sha256 HASH]"
@@ -684,74 +1322,49 @@ tools_command() {
             echo "       codebox tools list [--json]                   List the installed tools"
             echo "       codebox tools default NAME@VERSION            Make VERSION the default of NAME"
             echo "       codebox tools remove NAME@VERSION             Remove an installed version"
+            echo "       codebox tools prune [--keep N] [--dry-run] [--yes]"
+            echo "                                                     Remove old versions (shows them, then asks)"
             echo "       codebox tools path                            Print the store directory on the host"
+            echo "       codebox tools proposals [--json]              List the recipes agents proposed"
+            echo "       codebox tools show ID                         Review a proposal (summary, recipe, diff)"
+            echo "       codebox tools approve ID [--force]            Save a proposal as your recipe (--force replaces one)"
+            echo "       codebox tools reject ID                       Discard a proposal"
             echo "       codebox tools service status|stop             Show or stop the service agents install through"
             echo "       codebox tools audit [--name TEXT] [--instance NAME] [--json]"
-            echo "                                                     Show what agents asked the service to install"
-            echo "Agents see the store read-only at $TOOLS_CONTAINER_DIR (TOOLS_ENABLED in .env) and can install"
-            echo "catalog tools with codebox-tools install NAME[@VERSION] (TOOLS_AGENT_INSTALL in .env)."
+            echo "                                                     Show what agents asked the service to do"
+            echo "Agents see the store read-only at $TOOLS_CONTAINER_DIR (TOOLS_ENABLED in .env), can install"
+            echo "catalog tools with codebox-tools install NAME[@VERSION] (TOOLS_AGENT_INSTALL in .env, quota:"
+            echo "TOOLS_MAX_SIZE) and propose new recipes with codebox-tools propose FILE."
             echo "User recipes: $TOOLS_ROOT/recipes (override built-in recipes by name)"
             return 0
             ;;
         *)
-            exit_error "🛑 Error: unknown tools command '$sub' (expected install, list, recipes, remove, default, path, service or audit)"
+            exit_error "🛑 Error: unknown tools command '$sub' (expected install, list, recipes, remove, default, prune, path, proposals, show, approve, reject, service or audit)"
             ;;
     esac
 
-    # Same image as a normal launch (ENABLE_DOCKER selects the variant)
-    local enable_docker="${ENABLE_DOCKER:-}"
-    [ -n "$enable_docker" ] || enable_docker=$(read_env_value ENABLE_DOCKER)
-    local image="opencode-dev:latest"
-    [ "$enable_docker" = "true" ] && image="opencode-dev:docker"
-
-    local image_env image_uid image_gid image_rev
-    image_env=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image" 2>/dev/null || true)
-    if [ -z "$image_env" ]; then
-        exit_error "🛑 Error: the codebox image '$image' does not exist yet.
-   Run codebox once (in any project) to build it, then retry."
-    fi
-    resolve_tools_store "$image" \
-        || exit_error "🛑 Error: could not read the Ubuntu release and architecture of the image '$image'"
     if [ "$sub" = "path" ]; then
+        _tools_image_check any-rev || exit_error "$TOOLS_IMAGE_ERROR"
         printf '%s\n' "$TOOLS_STORE_DIR"
         return 0
     fi
+    _tools_image_check || exit_error "$TOOLS_IMAGE_ERROR"
 
-    image_uid=$(printf '%s\n' "$image_env" | awk -F= '$1=="UID"{print $2; exit}')
-    image_gid=$(printf '%s\n' "$image_env" | awk -F= '$1=="GID"{print $2; exit}')
-    image_rev=$(printf '%s\n' "$image_env" | awk -F= '$1=="CODEBOX_IMAGE_REV"{print $2; exit}')
-    if [ "$image_rev" != "$CODEBOX_IMAGE_REV" ] || [ "$image_uid" != "$(id -u)" ] || [ "$image_gid" != "$(id -g)" ]; then
-        exit_error "🛑 Error: the codebox image '$image' is outdated (image rev: ${image_rev:-none}, current: $CODEBOX_IMAGE_REV;
-   UID/GID: ${image_uid:-none}/${image_gid:-none}, current: $(id -u)/$(id -g)).
-   Run codebox once (in any project) to rebuild it, then retry."
+    # Host installs ignore the agents' quota, but say when it is already reached
+    if [ "$sub" = "install" ]; then
+        resolve_tools_max_size
+        if [ -n "$TOOLS_MAX_SIZE_BYTES" ]; then
+            local used
+            used=$(_dir_size_bytes "$TOOLS_STORE_DIR")
+            if [ -n "$used" ] && [ "$used" -gt "$TOOLS_MAX_SIZE_BYTES" ]; then
+                echo "⚠️  Warning: the store uses $(_human_size "$used"), more than TOOLS_MAX_SIZE ($TOOLS_MAX_SIZE_VALUE);"
+                echo "    agents cannot install tools until you free space (codebox tools prune, codebox tools remove)."
+            fi
+        fi
     fi
-
-    local builtin="$OPENCODE_DOCKER_DIR/tools/recipes"
-    [ -d "$builtin" ] || exit_error "🛑 Error: built-in recipes not found at $builtin"
-    mkdir -p "$TOOLS_STORE_DIR" "$TOOLS_ROOT/recipes"
-
-    local run_args=(--rm --init)
-    if [ -t 0 ] && [ -t 1 ]; then
-        run_args+=(-it -e TERM="${TERM:-xterm}")
-    fi
-    local var
-    for var in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY GITHUB_TOKEN; do
-        [ -n "${!var:-}" ] && run_args+=(-e "$var")
-    done
 
     local status=0
-    docker run "${run_args[@]}" \
-        --user "$(id -u):$(id -g)" \
-        --cap-drop ALL \
-        --security-opt no-new-privileges \
-        -v "$TOOLS_STORE_DIR:$TOOLS_CONTAINER_DIR" \
-        -v "$builtin:/opt/codebox/recipes/builtin:ro" \
-        -v "$TOOLS_ROOT/recipes:/opt/codebox/recipes/user:ro" \
-        --entrypoint python3 \
-        "$image" /usr/local/lib/codebox/tools-installer.py \
-        --store "$TOOLS_CONTAINER_DIR" \
-        --recipes /opt/codebox/recipes/builtin:/opt/codebox/recipes/user \
-        "$sub" "$@" || status=$?
+    _tools_installer --tty -- "$sub" "$@" || status=$?
     exit "$status"
 }
 
@@ -1173,6 +1786,8 @@ main() {
         echo "Usage: codebox [options] [tool-arguments]"
         echo "       codebox exchange status|stop [NET]|audit [--net NET] [--alias A] [--name TEXT] [--json]"
         echo "       codebox tools recipes|install NAME[@VERSION]|list|default NAME@VERSION|remove NAME@VERSION|path"
+        echo "       codebox tools prune [--keep N] [--dry-run] [--yes]"
+        echo "       codebox tools proposals [--json]|show ID|approve ID [--force]|reject ID"
         echo "       codebox tools service status|stop, codebox tools audit [--name TEXT] [--instance NAME] [--json]"
         echo "Options:"
         echo "  -n, --name NAME    Use NAME as the container root directory (temporary override)"
@@ -1201,8 +1816,10 @@ main() {
         echo "Exchange (set EXCHANGE_ENABLED in .env): file sharing on PROJECT_NETWORK, true (default) or false"
         echo "         manage it with: codebox exchange status|stop [NET]|audit"
         echo "Tools    (set TOOLS_ENABLED in .env): shared tools store, read-only at $TOOLS_CONTAINER_DIR, true (default) or false"
-        echo "         manage it with: codebox tools recipes|install|list|default|remove|path|service|audit"
-        echo "         agents install catalog tools (set TOOLS_AGENT_INSTALL in .env): true (default) or false"
+        echo "         manage it with: codebox tools recipes|install|list|default|remove|prune|path|service|audit"
+        echo "         agents install catalog tools (set TOOLS_AGENT_INSTALL in .env): true (default) or false,"
+        echo "         up to TOOLS_MAX_SIZE (e.g. 50G, default unlimited), and propose recipes that you review"
+        echo "         with: codebox tools proposals|show|approve|reject"
         echo "---------------------------------------------------------------"
     fi
 
@@ -1628,6 +2245,9 @@ main() {
     if [ "$TOOLS_AGENT_INSTALL_VALUE" != "true" ] && [ "$TOOLS_AGENT_INSTALL_VALUE" != "false" ]; then
         exit_error "🛑 Error: TOOLS_AGENT_INSTALL must be 'true' or 'false' (got: $TOOLS_AGENT_INSTALL_VALUE)"
     fi
+    # Store size above which the service refuses agent installs (empty = unlimited)
+    local TOOLS_MAX_SIZE_VALUE TOOLS_MAX_SIZE_BYTES
+    resolve_tools_max_size
 
     # Ensure host directory for Antigravity CLI (agy) data persists across sessions
     if [ "$LAUNCHER" = "agy" ] && [ ! -d "$HOME/.gemini" ]; then
@@ -1896,12 +2516,13 @@ main() {
     local USE_TOOLS_SERVICE=false
     if [ -n "$TOOLS_STORE" ] && [ "$TOOLS_AGENT_INSTALL_VALUE" = "true" ] && [ "$HELP_REQUESTED" != true ]; then
         if [ -d "$OPENCODE_DOCKER_DIR/tools/recipes" ] \
-            && mkdir -p "$TOOLS_ROOT/recipes" "$TOOLS_SERVICE_DIR/run" "$TOOLS_SERVICE_DIR/tokens" "$TOOLS_SERVICE_DIR/audit" 2>/dev/null \
-            && chmod 700 "$TOOLS_SERVICE_DIR" "$TOOLS_SERVICE_DIR/run" "$TOOLS_SERVICE_DIR/tokens" "$TOOLS_SERVICE_DIR/audit" 2>/dev/null; then
+            && mkdir -p "$TOOLS_ROOT/recipes" "$TOOLS_SERVICE_DIR/run" "$TOOLS_SERVICE_DIR/tokens" "$TOOLS_SERVICE_DIR/audit" "$TOOLS_PROPOSALS_DIR" 2>/dev/null \
+            && chmod 700 "$TOOLS_SERVICE_DIR" "$TOOLS_SERVICE_DIR/run" "$TOOLS_SERVICE_DIR/tokens" "$TOOLS_SERVICE_DIR/audit" "$TOOLS_PROPOSALS_DIR" 2>/dev/null; then
             USE_TOOLS_SERVICE=true
             TOOLS_SERVICE_IMAGE="$IMAGE_NAME"
             TOOLS_SERVICE_STORE="$TOOLS_STORE"
             TOOLS_SERVICE_BUILTIN="$OPENCODE_DOCKER_DIR/tools/recipes"
+            TOOLS_SERVICE_MAX_SIZE="$TOOLS_MAX_SIZE_BYTES"
         else
             echo "⚠️  Warning: could not prepare the tools service under $TOOLS_SERVICE_DIR; agents cannot install tools"
             echo ""

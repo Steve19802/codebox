@@ -166,6 +166,8 @@ codebox --update --version
 Usage: codebox [options] [tool-arguments]
        codebox exchange status|stop [NET]|audit [--net NET] [--alias A] [--name TEXT] [--json]
        codebox tools recipes|install NAME[@VERSION]|list|default NAME@VERSION|remove NAME@VERSION|path
+       codebox tools prune [--keep N] [--dry-run] [--yes]
+       codebox tools proposals [--json]|show ID|approve ID [--force]|reject ID
        codebox tools service status|stop, codebox tools audit [--name TEXT] [--instance NAME] [--json]
 Options:
   -n, --name NAME    Use NAME as the container root directory (temporary override)
@@ -194,8 +196,10 @@ Docker   (set ENABLE_DOCKER in .env): isolated Docker inside codebox (runs under
 Exchange (set EXCHANGE_ENABLED in .env): file sharing on PROJECT_NETWORK, true (default) or false
          manage it with: codebox exchange status|stop [NET]|audit
 Tools    (set TOOLS_ENABLED in .env): shared tools store, read-only at /opt/codebox/tools, true (default) or false
-         manage it with: codebox tools recipes|install|list|default|remove|path|service|audit
-         agents install catalog tools (set TOOLS_AGENT_INSTALL in .env): true (default) or false
+         manage it with: codebox tools recipes|install|list|default|remove|prune|path|service|audit
+         agents install catalog tools (set TOOLS_AGENT_INSTALL in .env): true (default) or false,
+         up to TOOLS_MAX_SIZE (e.g. 50G, default unlimited), and propose recipes that you review
+         with: codebox tools proposals|show|approve|reject
 ---------------------------------------------------------------
 ```
 
@@ -771,6 +775,7 @@ codebox tools install blender            # the recipe's default version; blender
 codebox tools list                       # installed tools and versions
 codebox tools default blender@4.2.3      # version used when an agent asks for "blender"
 codebox tools remove blender@4.2.3
+codebox tools prune                      # remove old versions: shows them, then asks (--keep N, --dry-run, --yes)
 codebox tools path                       # the store directory on the host
 ```
 
@@ -817,13 +822,42 @@ codebox tools service stop               # installed tools are kept
   mounted read-only at `/run/codebox-tools`, rather than a shared Docker network, which would let unrelated
   instances reach each other. Each launch gets a random token that only that container and the service know
   (passed through the environment, never on a command line), so every request is attributed to an instance.
-- **Audit:** `~/.local/share/codebox/tools/service/audit/*.jsonl` gets one line per request, including refused ones.
+- **Audit:** `~/.local/share/codebox/tools/service/audit/*.jsonl` gets one line per request, including refused ones,
+  plus your approvals, rejections and prunes (instance `host`).
+- **Quota:** set `TOOLS_MAX_SIZE` in `.env` (for example `50G`) and the service refuses agent installs once the
+  store would grow past it. Your own `codebox tools install` is not limited, but warns when the store is already
+  over. A change applies when the service restarts (once no instance uses it).
 - **Lifecycle:** the service starts with the first instance that uses it and stops when the last one exits. It runs
   from the codebox image as your user, with no capabilities, a read-only root filesystem and network access for
   the downloads. After a codebox update it is restarted with the new image once no instance uses it. If it
   cannot start, instances launch anyway; only agent installs are unavailable.
 - Set `TOOLS_AGENT_INSTALL=false` in `.env` (or `TOOLS_AGENT_INSTALL=false codebox`) to keep the store read-only
   for agents with no way to request installs; ask them to tell you which tool they need instead.
+
+### Recipes proposed by agents
+
+When no recipe exists for a tool, an agent can write one and propose it. Nothing is installed until you approve it:
+
+```bash
+# Inside a codebox instance
+codebox-tools propose mytool.toml         # the service validates it and queues it for you
+```
+
+```bash
+# On the host
+codebox tools proposals                  # pending proposals: who, when, why, how many warnings
+codebox tools show ID                    # review it: download URL, checksum, commands, packages, warnings, diff
+codebox tools approve ID                 # saves it as ~/.local/share/codebox/tools/recipes/NAME.toml
+codebox tools reject ID                  # discards it
+```
+
+- **Review:** `show` re-validates the recipe with the installer (no network) and highlights what deserves a look:
+  where the download comes from, the checksum, the commands put on `PATH`, Ubuntu packages and environment
+  variables. When you already have a recipe with that name, or a built-in one exists, it shows the diff.
+- **Approve:** the recipe is validated again and copied into your recipes. An existing recipe of yours is only
+  replaced with `--force`; replacing a built-in recipe is allowed, with a warning. Then the agent can run
+  `codebox-tools install NAME` (or you `codebox tools install NAME`).
+- Proposals live in `~/.local/share/codebox/tools/service/proposals/` until you approve or reject them.
 
 ## Updating OpenCode
 
