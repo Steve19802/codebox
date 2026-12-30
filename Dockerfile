@@ -249,8 +249,11 @@ RUN ARCH="${TARGETARCH}" && \
       chmod 0755 /usr/local/bin/opencode && \
       rm /tmp/opencode.tar.gz; \
     fi && \
-    # Verify installation
-    opencode --version
+    # Verify installation. Running opencode creates its temp folder
+    # (/tmp/opencode) and Bun's runtime library in /tmp; remove them so the
+    # image does not ship root-owned copies the container user cannot write.
+    opencode --version && \
+    rm -rf /tmp/opencode /tmp/.bun-*
 
 # ========================================
 # Install optional Antigravity CLI (agy)
@@ -455,7 +458,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 # docker.bashrc). codebox.sh rebuilds the image when this differs from its
 # CODEBOX_IMAGE_REV.
 # ========================================
-ENV CODEBOX_IMAGE_REV=12
+ENV CODEBOX_IMAGE_REV=13
 
 # ========================================
 # Set OpenCode as the entrypoint
