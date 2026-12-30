@@ -1488,7 +1488,7 @@ build_exclude_args() {
     EXCLUDE_ARGS=()
     EXCLUDED_PATHS=()
 
-    if [ -f "$ignore_file" ]; then
+    if [ -f "$ignore_file" ] && [ ! -L "$ignore_file" ]; then
         while IFS= read -r line || [ -n "$line" ]; do
             line="${line%$'\r'}"
             line="${line#"${line%%[![:space:]]*}"}"
@@ -1571,7 +1571,11 @@ build_exclude_args() {
         fi
     done
 
-    if [ -f "$ignore_file" ]; then
+    # A symlink is never mounted: Docker would mount its target, which the
+    # agent could point at any host file
+    if [ -L "$ignore_file" ]; then
+        echo "⚠️  Warning: .codeboxignore is a symlink; codebox ignores it and does not mount it read-only"
+    elif [ -f "$ignore_file" ]; then
         local ignore_hidden=false
         for rel in "${EXCLUDED_PATHS[@]}"; do
             [ "$rel" = ".codeboxignore" ] && ignore_hidden=true

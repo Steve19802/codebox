@@ -264,7 +264,8 @@ certs/**/*.key
   requires bash 4 or later on the host.
 - Paths that do not exist are skipped with a warning. Paths that resolve outside the workspace
   (for example through a symlink) and the workspace root itself are rejected.
-- `.codeboxignore` is mounted read-only, so the container cannot change what the next launch hides.
+- `.codeboxignore` is mounted read-only, so the container cannot change what the next launch hides. A
+  `.codeboxignore` that is a symlink is ignored, since mounting it would expose its target.
 - Hidden paths are listed as `[Hidden]` under the volume mounts shown at startup.
 - **Git-tracked paths:** inside the container, git reports hidden tracked files as deleted. codebox
   warns at startup; do not commit those deletions from inside the container. Hiding untracked or
