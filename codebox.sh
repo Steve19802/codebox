@@ -1651,11 +1651,21 @@ build_gpu_args() {
     GPU_ARGS=()
     GPU_KIND=""
 
-    # Linux drivers create the device files; WSL2 has none (the GPU comes
-    # through /dev/dxg), but its nvidia-smi still lists the GPU
-    if [ -e /dev/nvidiactl ] || [ -e /proc/driver/nvidia/version ] \
-        || { command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | grep -q '^GPU '; }; then
+    # Linux drivers create the device files. WSL2 has none: the GPU comes
+    # through /dev/dxg, and the Windows NVIDIA driver provides libcuda and
+    # nvidia-smi in /usr/lib/wsl/lib (not always on PATH)
+    local smi
+    if [ -e /dev/nvidiactl ] || [ -e /proc/driver/nvidia/version ]; then
         nvidia_gpu=true
+    elif [ -e /dev/dxg ] && compgen -G "/usr/lib/wsl/lib/libcuda.so*" >/dev/null; then
+        nvidia_gpu=true
+    else
+        for smi in nvidia-smi /usr/lib/wsl/lib/nvidia-smi nvidia-smi.exe; do
+            if command -v "$smi" >/dev/null 2>&1 && "$smi" -L 2>/dev/null | grep -q '^GPU '; then
+                nvidia_gpu=true
+                break
+            fi
+        done
     fi
     if command -v nvidia-container-cli >/dev/null 2>&1 \
         || command -v nvidia-container-runtime-hook >/dev/null 2>&1 \
