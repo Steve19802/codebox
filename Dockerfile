@@ -153,9 +153,11 @@ RUN \
 
 # ========================================
 # Create workspace and config directories with proper permissions
+# (parents of every mount point under $HOME must exist here: Docker creates
+# missing ones owned by root, e.g. ~/.cache for the ~/.cache/opencode mount)
 # ========================================
-RUN mkdir -p /${CODEBOX_NAME} /home/${USERNAME}/.config/opencode /home/${USERNAME}/.local/share/opencode /home/${USERNAME}/.local/state/opencode \
-  && chown -R ${UID}:${GID} /${CODEBOX_NAME} /home/${USERNAME}/.config /home/${USERNAME}/.local
+RUN mkdir -p /${CODEBOX_NAME} /home/${USERNAME}/.config/opencode /home/${USERNAME}/.local/share/opencode /home/${USERNAME}/.local/state/opencode /home/${USERNAME}/.cache/opencode \
+  && chown -R ${UID}:${GID} /${CODEBOX_NAME} /home/${USERNAME}/.config /home/${USERNAME}/.local /home/${USERNAME}/.cache
 
 # ========================================
 # Create optional Snakemake + mamba environment
@@ -458,7 +460,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 # docker.bashrc). codebox.sh rebuilds the image when this differs from its
 # CODEBOX_IMAGE_REV.
 # ========================================
-ENV CODEBOX_IMAGE_REV=13
+ENV CODEBOX_IMAGE_REV=14
 
 # ========================================
 # Set OpenCode as the entrypoint

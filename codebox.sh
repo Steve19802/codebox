@@ -53,7 +53,7 @@ read_env_value() {
 
 # Revision of the scripts baked into the image (must match the Dockerfile's
 # CODEBOX_IMAGE_REV); a mismatch triggers a rebuild so changes are picked up.
-CODEBOX_IMAGE_REV=13
+CODEBOX_IMAGE_REV=14
 
 # Lowercase a name and reduce it to a network alias: [a-z0-9-], no leading,
 # trailing or repeated dashes, at most 63 characters.
