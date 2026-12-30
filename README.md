@@ -562,7 +562,8 @@ per launch: `GPU_ENABLED=true codebox`.
 How the GPU is passed depends on the machine. `GPU_TYPE` in `.env` (or the shell) chooses; it is a machine
 setting, so a project cannot set it:
 
-- `auto` (default): NVIDIA when the machine has an NVIDIA driver and the
+- `auto` (default): NVIDIA when the machine has an NVIDIA driver (found through its device files, or
+  `nvidia-smi` on WSL2, which has none) and the
   [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/), otherwise the
   `/dev/dri` devices (Intel, AMD).
 - `nvidia`: `--gpus all` with the compute, utility and graphics driver capabilities. The toolkit adds the host

@@ -1651,12 +1651,15 @@ build_gpu_args() {
     GPU_ARGS=()
     GPU_KIND=""
 
-    if [ -e /dev/nvidiactl ] || [ -e /proc/driver/nvidia/version ]; then
+    # Linux drivers create the device files; WSL2 has none (the GPU comes
+    # through /dev/dxg), but its nvidia-smi still lists the GPU
+    if [ -e /dev/nvidiactl ] || [ -e /proc/driver/nvidia/version ] \
+        || { command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | grep -q '^GPU '; }; then
         nvidia_gpu=true
     fi
     if command -v nvidia-container-cli >/dev/null 2>&1 \
         || command -v nvidia-container-runtime-hook >/dev/null 2>&1 \
-        || docker info --format '{{range $name, $_ := .Runtimes}}{{println $name}}{{end}}' 2>/dev/null | grep -qx nvidia; then
+        || docker info 2>/dev/null | grep -Eq '^ *Runtimes:.* nvidia( |$)|nvidia\.com/gpu'; then
         toolkit=true
     fi
     if [ "$type" = nvidia ] || { [ "$type" = auto ] && [ "$nvidia_gpu" = true ]; }; then
@@ -1683,7 +1686,8 @@ build_gpu_args() {
         [ -c "$dev" ] && nodes+=("$dev")
     done
     if [ ${#nodes[@]} -eq 0 ]; then
-        echo "⚠️  Warning: GPU_ENABLED=true but this machine has no GPU devices (/dev/dri); starting without a GPU"
+        echo "⚠️  Warning: GPU_ENABLED=true but no usable GPU was found (no NVIDIA GPU listed by nvidia-smi or"
+        echo "    driver files, no /dev/dri devices); starting without a GPU"
         return 0
     fi
     GPU_ARGS=(--device /dev/dri)
