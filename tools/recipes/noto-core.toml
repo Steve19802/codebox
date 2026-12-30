@@ -1,0 +1,4 @@
+description = "Noto fonts for Latin, Greek, Cyrillic and most other scripts (sans, serif, mono)"
+notes = "Fonts only: every shared tool sees them. Version is the Ubuntu release the packages come from."
+default_version = "noble"
+debs = ["fonts-noto-core", "fonts-noto-mono"]

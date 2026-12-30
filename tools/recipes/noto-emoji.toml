@@ -1,0 +1,4 @@
+description = "Noto Color Emoji font"
+notes = "Fonts only: every shared tool sees it. Version is the Ubuntu release the package comes from."
+default_version = "noble"
+debs = ["fonts-noto-color-emoji"]

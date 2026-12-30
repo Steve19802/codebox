@@ -95,12 +95,12 @@ blender = "blender"
 | `notes` | One or two lines for the agent, such as how to run the tool headless. Shown in the agent's environment notes |
 | `default_version` | Used when `install` gets no `@VERSION` |
 | `arch` | Optional list (`uname -m` values); the install is refused on other machines |
-| `url` | Download URL template |
+| `url` | Download URL template. Optional for a recipe with only `debs` (see below) |
 | `format` | `tar` (any compression), `zip`, `appimage` (unpacked once with `--appimage-extract`, so no FUSE is needed) or `file` (a single executable) |
 | `strip_components` | `tar`/`zip`: leading path components to drop |
 | `file_name` | `file`: name of the executable in the store (default: the URL's file name) |
 | `debs` | Ubuntu packages the tool needs. Only those the codebox image lacks are fetched, from the signed Ubuntu archive, and unpacked without root |
-| `[commands]` | Command name → path inside the tool, or an array: path followed by fixed leading arguments (`freecadcmd = ["AppRun", "freecadcmd"]`) |
+| `[commands]` | Command name → path inside the tool, or an array: path followed by fixed leading arguments (`freecadcmd = ["AppRun", "freecadcmd"]`). Optional: a recipe without commands only installs content (see below) |
 | `[env]` | Extra environment variables the command wrappers set |
 
 Placeholders in `url`, `checksum_url`, `github_tag`, `asset` and `file_name`: `{version}`, `{major}`, `{minor}`,
@@ -109,7 +109,7 @@ Placeholders in `url`, `checksum_url`, `github_tag`, `asset` and `file_name`: `{
 
 ## Checksums
 
-A checksum is mandatory; the download is verified while it streams and the install is refused on a mismatch.
+A checksum is mandatory for a download; the download is verified while it streams and the install is refused on a mismatch.
 Sources, tried in this order:
 
 1. `codebox tools install NAME@VERSION --sha256 HASH`
@@ -119,6 +119,10 @@ Sources, tried in this order:
    name): the `digest` GitHub publishes for the release asset. With `github_release`, `url` is optional
 
 Set `GITHUB_TOKEN` in the host shell to avoid GitHub API rate limits.
+
+A recipe with only `debs` and no download needs no checksum: apt verifies the packages against Ubuntu's signed
+archive. Such a recipe cannot have commands (there is nothing for them to point into), and its install is refused
+when the image already has all its packages. Its version is a free label, such as the Ubuntu release name.
 
 ## How commands are exposed
 
@@ -133,10 +137,34 @@ Packages listed in `debs` are unpacked into the store as they are, so some of th
 the image does not have (for example fontconfig's rules in `/usr/share/fontconfig`). The installer retargets
 those links into the store when the target is in one of the tool's packages.
 
-When a tool's packages bring fontconfig or fonts (for example `fontconfig`, `fonts-liberation`,
-`fonts-dejavu-core` for a browser), the installer writes a font configuration for that tool and its wrappers set
-`FONTCONFIG_FILE` and `FONTCONFIG_PATH`, so `sans-serif`, `serif` and names such as `Arial` resolve to the stored
-fonts. A recipe's `[env]` overrides these variables.
+The image has no fontconfig setup, so the installer writes a font configuration for every tool with commands and
+its wrappers set `FONTCONFIG_FILE` (and `FONTCONFIG_PATH` when one of the tool's packages brings fontconfig's
+rules). When the packages bring fontconfig and fonts (for example `fontconfig`, `fonts-liberation`,
+`fonts-dejavu-core` for a browser), `sans-serif`, `serif` and names such as `Arial` resolve to the stored fonts.
+A recipe's `[env]` overrides these variables.
+
+Fonts are shared or private depending on where they come from:
+
+- **Shared:** fonts installed by a recipe without commands, from its packages' `usr/share/fonts` and from font
+  files (`.ttf`, `.otf`, `.ttc`, `.otc`) in its download. Every tool sees them: the store's `fonts.conf` lists
+  them and each tool's configuration includes it. Only the default version of a font recipe counts.
+- **Private:** fonts that come with a tool (its packages or its download) stay with that tool.
+
+Built-in font recipes, none installed by default:
+
+| Recipe | Contents |
+|---|---|
+| `noto-core` | Noto Sans, Serif and Mono for Latin, Greek, Cyrillic and most other scripts (about 45 MB) |
+| `noto-cjk` | Noto Sans and Serif CJK for Chinese, Japanese and Korean (about 90 MB) |
+| `noto-emoji` | Noto Color Emoji (about 10 MB) |
+
+A font recipe is a few lines:
+
+```toml
+description = "Noto Color Emoji font"
+default_version = "noble"
+debs = ["fonts-noto-color-emoji"]
+```
 
 Tools installed before a fix like this was added can be updated without reinstalling: run `codebox tools repair`
 on the host.

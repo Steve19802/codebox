@@ -784,12 +784,14 @@ codebox tools path                       # the store directory on the host
   user with no capabilities, and with the store mounted read-write at the same `/opt/codebox/tools` path that
   agents see (some tools embed their install path). It needs network access for the downloads. The image must
   exist and be current: run `codebox` once first if it asks you to.
-- **Recipes:** built-in recipes (Blender and FreeCAD) live in [`tools/recipes/`](tools/recipes/README.md), which
-  also documents the recipe format. Your own recipes go in `~/.local/share/codebox/tools/recipes/`; a user recipe
+- **Recipes:** built-in recipes (Blender, FreeCAD and the Noto fonts) live in
+  [`tools/recipes/`](tools/recipes/README.md), which also documents the recipe format. Your own recipes go in `~/.local/share/codebox/tools/recipes/`; a user recipe
   replaces a built-in one with the same name.
 - **Store:** `~/.local/share/codebox/tools/<codename>-<arch>/`, one per Ubuntu release and architecture of the
   image (for example `noble-amd64`), since installed packages and binaries only run there. If the image moves to
   another Ubuntu release, tools are installed again into a new store.
+- **Fonts:** a recipe without commands (such as `noto-core`, `noto-cjk`, `noto-emoji`) only installs content;
+  its fonts are visible to every shared tool. Fonts that come with a tool stay private to it.
 - **Agents:** their [environment notes](#agent-environment-context) list the installed tools, and they can install
   catalog tools themselves (see below).
 - **Concurrency:** `codebox tools install` on the host and installs requested by agents can run at the same time;

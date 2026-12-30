@@ -33,6 +33,9 @@ try:
     for name in sorted(tools):
         t = tools[name]
         cmds = ", ".join(f"`{c}`" for c in t.get("commands", []))
+        if not cmds:
+            v = t.get("versions", {}).get(t.get("default"), {})
+            cmds = "fonts available to every shared tool" if v.get("fonts") else "no commands"
         line = f"- `{name}` {t.get('default', '?')}: {cmds}"
         if t.get("notes"):
             line += f". {t['notes']}"
@@ -80,6 +83,7 @@ EOF
 EOF
     fi
     cat <<EOF
+- Shared tools see the fonts of installed font recipes (recipes without commands, such as \`noto-core\`). If a shared tool renders text with missing glyphs or the wrong font, install a font recipe instead of copying fonts into the project.
 - Language packages (npm, pip, ...) are not shared tools: keep project dependencies inside the project; anything installed outside it lasts only for this session.
 EOF
 }

@@ -1,0 +1,4 @@
+description = "Noto Sans and Serif CJK fonts for Chinese, Japanese and Korean"
+notes = "Fonts only: every shared tool sees them. About 90 MB. Version is the Ubuntu release the packages come from."
+default_version = "noble"
+debs = ["fonts-noto-cjk"]

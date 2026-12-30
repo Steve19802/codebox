@@ -161,7 +161,7 @@ cmd_list() {
         .[]
         | . as $t
         | "\(.name)  " + ([.versions[].version | if . == $t.default then . + " (default)" else . end] | join(", ")),
-          "  commands: " + (.commands | join(", ")),
+          "  commands: " + (.commands | if length == 0 then "none" else join(", ") end),
           (if .notes != "" then "  notes: " + .notes else empty end)
         end' "$body"
 }
