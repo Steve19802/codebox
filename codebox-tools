@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+# Install catalog tools into the shared tools store through the codebox tools
+# service (the user approves each install).
+set -Eeuo pipefail
+
+PROG=codebox-tools
+
+usage() {
+    cat <<'EOF'
+Usage: codebox-tools COMMAND
+
+Commands:
+  recipes [--json]          Tools that can be installed (recipes) and their default versions
+  list [--json]             Installed shared tools, versions and commands
+  install NAME[@VERSION]    Install a recipe into the shared store (default: the recipe's version)
+
+Installed tools are shared by all codebox instances, kept between sessions,
+and their commands are on PATH (/opt/codebox/tools/bin). Only recipes that
+carry their own checksum can be installed from here; other tools need the
+user (`codebox tools install` on the host). Installs can take several minutes
+and keep going in the background if this command is interrupted: check with
+`codebox-tools list`. Installed versions cannot be removed or replaced from
+here.
+
+Exit status of install: 0 installed (or already installed), 1 failed,
+2 the connection dropped before the result (the install continues).
+
+Options:
+  -h, --help   Show this help
+EOF
+}
+
+die() {
+    echo "${PROG}: $*" >&2
+    exit 1
+}
+
+SOCKET="${CODEBOX_TOOLS_SOCKET-/run/codebox-tools/tools.sock}"
+BASE_URL="http://codebox-tools"
+DISABLED="the shared tools service is not enabled for this instance; ask the user to install the tool with \`codebox tools install NAME\` on the host"
+UNREACHABLE="the shared tools service is not running (cannot connect to ${SOCKET}); ask the user to restart codebox or to install the tool with \`codebox tools install NAME\` on the host"
+CURL_CFG=""
+TMP_FILES=()
+cleanup() { rm -f "${TMP_FILES[@]}"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# new_tmp VAR -> VAR = a temp file removed on exit
+new_tmp() {
+    local _tmp
+    _tmp=$(mktemp)
+    TMP_FILES+=("$_tmp")
+    printf -v "$1" '%s' "$_tmp"
+}
+
+check_socket() {
+    [ -n "$SOCKET" ] || die "$DISABLED"
+    [ -S "$SOCKET" ] || die "$UNREACHABLE"
+}
+
+load_token() {
+    local token="${CODEBOX_TOOLS_TOKEN:-}" file="$HOME/.codebox/tools-token"
+    if [ -z "$token" ] && [ -e "$file" ]; then
+        [ -r "$file" ] || die "cannot read ${file}"
+        token=$(tr -d '[:space:]' < "$file")
+    fi
+    [ -n "$token" ] || die "no tools token (CODEBOX_TOOLS_TOKEN is unset and ${file} is missing); ${DISABLED}"
+    new_tmp CURL_CFG
+    # Keep the token off the command line (visible in ps)
+    token="${token//\\/\\\\}"
+    printf 'header = "Authorization: Bearer %s"\n' "${token//\"/\\\"}" > "$CURL_CFG"
+}
+
+# http_fail CODE BODY_FILE -> dies with a friendly message
+http_fail() {
+    local code="$1" msg
+    msg=$(jq -r '.error // empty' "$2" 2>/dev/null) || msg=""
+    [ -n "$msg" ] || msg=$(head -c 300 "$2" | tr -d '\0')
+    case "$code" in
+        401) die "HTTP 401: ${msg:-unauthorized}; the tools service does not know this instance's token (ask the user to restart the instance)" ;;
+        *) die "${msg:-HTTP ${code}: request failed}" ;;
+    esac
+}
+
+# get PATH BODY_FILE -> dies unless HTTP 2xx
+get() {
+    local rc=0 code
+    code=$(curl -sS -K "$CURL_CFG" --unix-socket "$SOCKET" --connect-timeout 5 --max-time 90 \
+        -o "$2" -w '%{http_code}' "${BASE_URL}$1" 2>/dev/null) || rc=$?
+    if [ -z "$code" ] || [ "$code" = 000 ]; then
+        case "$rc" in
+            7) die "$UNREACHABLE" ;;
+            *) die "no valid reply from the tools service at ${SOCKET} (curl exit ${rc})" ;;
+        esac
+    fi
+    [[ "$code" == 2?? ]] || http_fail "$code" "$2"
+    [ "$rc" -eq 0 ] || die "transfer with the tools service was interrupted (curl exit ${rc})"
+}
+
+cmd_recipes() {
+    local body
+    new_tmp body
+    get /recipes "$body"
+    if [ "$JSON" = true ]; then
+        jq . "$body"
+        return
+    fi
+    jq -r '
+        if length == 0 then "No recipes found." else
+        (map(.name | length) | max) as $w
+        | .[]
+        | (.default_version // "-") as $v
+        | ([.name, (" " * ($w - (.name | length)))] | add) + "  " + ($v + (" " * ([10 - ($v | length), 0] | max)))
+          + "  " + .description
+          + (if (.installed | length) > 0 then " [installed: " + (.installed | join(", ")) + "]" else "" end)
+          + (if .checksum_any_version then ""
+             elif (.checksum_versions | length) == 0 then " [user only: no checksum in the recipe]"
+             else " [versions: " + (.checksum_versions | join(", ")) + "]" end)
+        end' "$body"
+}
+
+cmd_list() {
+    local body
+    new_tmp body
+    get /tools "$body"
+    if [ "$JSON" = true ]; then
+        jq . "$body"
+        return
+    fi
+    jq -r '
+        if length == 0 then "No tools installed." else
+        .[]
+        | . as $t
+        | "\(.name)  " + ([.versions[].version | if . == $t.default then . + " (default)" else . end] | join(", ")),
+          "  commands: " + (.commands | join(", ")),
+          (if .notes != "" then "  notes: " + .notes else empty end)
+        end' "$body"
+}
+
+INSTALL_DONE=false
+interrupted() {
+    if [ "$INSTALL_DONE" = false ]; then
+        echo "${PROG}: interrupted; the install continues in the background. Run \`codebox-tools list\` later to check." >&2
+    fi
+    exit "$1"
+}
+
+cmd_install() {
+    local ref="$1" name version body line result="" status="" errbody="" rc=0 pid
+    name="${ref%%@*}"
+    version=""
+    [[ "$ref" == *@* ]] && version="${ref#*@}"
+    [[ "$name" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]] || die "invalid tool name: ${name}"
+    if [[ "$ref" == *@* ]]; then
+        [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9._+~-]{0,63}$ ]] || die "invalid version: ${version}"
+        body=$(jq -cn --arg n "$name" --arg v "$version" '{name: $n, version: $v}')
+    else
+        body=$(jq -cn --arg n "$name" '{name: $n}')
+    fi
+
+    trap 'interrupted 130' INT
+    trap 'interrupted 143' TERM
+    trap 'interrupted 129' HUP
+    # No overall time limit: downloads can be large
+    while IFS= read -r line; do
+        case "$line" in
+            "CODEBOX-TOOLS-RESULT "*) result="${line#CODEBOX-TOOLS-RESULT }" ;;
+            "CODEBOX-HTTP-STATUS "*) status="${line#CODEBOX-HTTP-STATUS }" ;;
+            '{"error"'*) errbody="$line" ;;
+            "") ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done < <(curl -sS -N -K "$CURL_CFG" --unix-socket "$SOCKET" --connect-timeout 5 \
+                -H 'Content-Type: application/json' --data-binary "$body" \
+                -w '\nCODEBOX-HTTP-STATUS %{http_code}\n' "${BASE_URL}/install" 2>/dev/null)
+    pid=$!
+    wait "$pid" || rc=$?
+    INSTALL_DONE=true
+
+    if [ -z "$status" ] || [ "$status" = 000 ]; then
+        [ "$rc" -eq 7 ] && die "$UNREACHABLE"
+        die "no valid reply from the tools service at ${SOCKET} (curl exit ${rc})"
+    fi
+    if [[ "$status" != 2?? ]]; then
+        local f
+        new_tmp f
+        printf '%s\n' "$errbody" > "$f"
+        http_fail "$status" "$f"
+    fi
+    case "$result" in
+        ok*)
+            echo "${PROG}: ${result}"
+            exit 0 ;;
+        "error "*)
+            echo "${PROG}: install failed: ${result#error }" >&2
+            exit 1 ;;
+        *)
+            echo "${PROG}: the connection to the tools service dropped before the install finished; it continues in the background. Run \`codebox-tools list\` later to check." >&2
+            exit 2 ;;
+    esac
+}
+
+JSON=false
+ARGS=()
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --json) JSON=true; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; ARGS+=("$@"); break ;;
+        -?*) die "unknown option: $1 (see --help)" ;;
+        *) ARGS+=("$1"); shift ;;
+    esac
+done
+
+[ ${#ARGS[@]} -ge 1 ] || { usage >&2; exit 1; }
+COMMAND="${ARGS[0]}"
+case "$COMMAND" in
+    recipes|list)
+        [ ${#ARGS[@]} -eq 1 ] || { usage >&2; exit 1; }
+        check_socket
+        load_token
+        "cmd_${COMMAND}" ;;
+    install)
+        [ ${#ARGS[@]} -eq 2 ] || die "usage: ${PROG} install NAME[@VERSION]"
+        [ "$JSON" = false ] || die "--json is not supported by install"
+        check_socket
+        load_token
+        cmd_install "${ARGS[1]}" ;;
+    *) die "unknown command: ${COMMAND} (see --help)" ;;
+esac

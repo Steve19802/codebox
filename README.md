@@ -16,7 +16,7 @@ A bash script that runs OpenCode in a Docker container. It dynamically mounts yo
 - **Docker inside CodeBox** - Optional private Docker daemon under the Sysbox runtime, without access to the host's Docker (see [Sysbox Runtime](#sysbox-runtime-and-docker-inside-codebox))
 - **Agent-to-agent prompts** - Instances on a Docker network can send prompts to each other with `codebox-send` (see [`--expose`](#agent-to-agent-prompts---expose))
 - **Audited file sharing** - Instances on a Docker network share files through an exchange that logs every access (see [Sharing Files](#sharing-files-between-instances))
-- **Shared tools** - Heavy tools (Blender, FreeCAD) installed once on the host and mounted read-only into every instance (see [Shared Tools](#shared-tools))
+- **Shared tools** - Heavy tools (Blender, FreeCAD) installed once on the host (or by agents, after you approve) and mounted read-only into every instance (see [Shared Tools](#shared-tools))
 - **OAuth authentication support** - Built-in port forwarding for OpenAI and GitHub Copilot sign-in
 - **Customizable config directory** - Mount your own OpenCode config for dotfiles integration
 - **Bash debug mode** - Open an interactive shell for troubleshooting with `--bash`
@@ -166,6 +166,7 @@ codebox --update --version
 Usage: codebox [options] [tool-arguments]
        codebox exchange status|stop [NET]|audit [--net NET] [--alias A] [--name TEXT] [--json]
        codebox tools recipes|install NAME[@VERSION]|list|default NAME@VERSION|remove NAME@VERSION|path
+       codebox tools service status|stop, codebox tools audit [--name TEXT] [--instance NAME] [--json]
 Options:
   -n, --name NAME    Use NAME as the container root directory (temporary override)
   -u, --update       Rebuild docker and update OpenCode before starting container
@@ -193,7 +194,8 @@ Docker   (set ENABLE_DOCKER in .env): isolated Docker inside codebox (runs under
 Exchange (set EXCHANGE_ENABLED in .env): file sharing on PROJECT_NETWORK, true (default) or false
          manage it with: codebox exchange status|stop [NET]|audit
 Tools    (set TOOLS_ENABLED in .env): shared tools store, read-only at /opt/codebox/tools, true (default) or false
-         manage it with: codebox tools recipes|install|list|default|remove|path
+         manage it with: codebox tools recipes|install|list|default|remove|path|service|audit
+         agents install catalog tools (set TOOLS_AGENT_INSTALL in .env): true (default) or false
 ---------------------------------------------------------------
 ```
 
@@ -343,9 +345,11 @@ OpenCode host directories use the `opencode2` suffix described above). `dev` is 
 | Wayland socket, `/tmp/.X11-unix`, X11 cookie | Same paths / `/tmp/.codebox.Xauthority` | [Clipboard](#clipboard) (per `DISPLAY_FORWARDING`) |
 | Docker volume `DOCKER_DATA_VOLUME` | `/var/lib/docker` | Inner Docker data (only with `ENABLE_DOCKER=true` and the volume set) |
 | `~/.local/share/codebox/tools/<codename>-<arch>/` (read-only) | `/opt/codebox/tools` | [Shared tools](#shared-tools) (unless `TOOLS_ENABLED=false`) |
+| `~/.local/share/codebox/tools/service/run/` (read-only) | `/run/codebox-tools` | Socket of the [tools service](#agents-installing-tools) (unless `TOOLS_AGENT_INSTALL=false`) |
 
 The exchange folder (`~/.local/share/codebox/exchange/<network>/`) is mounted only into the exchange container,
-never into agent containers. Set `SHOW_MOUNTS=false` in `.env` to hide the mount list printed at startup.
+never into agent containers; likewise the tools service's tokens and audit log
+(`~/.local/share/codebox/tools/service/{tokens,audit}/`) are mounted only into the tools service. Set `SHOW_MOUNTS=false` in `.env` to hide the mount list printed at startup.
 
 ## Configuration
 
@@ -780,9 +784,46 @@ codebox tools path                       # the store directory on the host
 - **Store:** `~/.local/share/codebox/tools/<codename>-<arch>/`, one per Ubuntu release and architecture of the
   image (for example `noble-amd64`), since installed packages and binaries only run there. If the image moves to
   another Ubuntu release, tools are installed again into a new store.
-- **Agents:** their [environment notes](#agent-environment-context) list the installed tools. Agents cannot install
-  tools themselves yet; ask them to tell you which tool they need.
+- **Agents:** their [environment notes](#agent-environment-context) list the installed tools, and they can install
+  catalog tools themselves (see below).
+- **Concurrency:** `codebox tools install` on the host and installs requested by agents can run at the same time;
+  the installer serializes writes with a lock in the store.
 - Set `TOOLS_ENABLED=false` in `.env` (or `TOOLS_ENABLED=false codebox`) to launch without the store.
+
+### Agents installing tools
+
+An agent that needs a catalog tool can install it into the shared store, so it is there for every instance:
+
+```bash
+# Inside a codebox instance
+codebox-tools install blender            # or blender@VERSION; asks you for approval first
+```
+
+```bash
+# On the host
+codebox tools service status             # is the service running, which store, how many instances use it
+codebox tools audit                      # who asked for what, and what happened (--instance, --name, --json)
+codebox tools service stop               # installed tools are kept
+```
+
+- **Approval:** OpenCode v2 and Claude Code ask you before the agent runs `codebox-tools install` (an OpenCode
+  managed policy and Claude Code managed settings, baked into the image). OpenCode v1 has no such prompt, and
+  agy and `codebox --bash` sessions run it without asking.
+- **The service is the boundary, the prompt is consent:** agents never get write access to the store. A separate
+  container, `codebox-tools`, does the work, and it only installs, only from a recipe (built-in or yours) that
+  carries its own checksum, whatever the agent asks for: no URLs and no checksum overrides. Use `codebox tools`
+  on the host for anything else (removing versions, changing defaults, recipes without a checksum).
+- **Transport:** agents reach the service through a UNIX socket in `~/.local/share/codebox/tools/service/run/`,
+  mounted read-only at `/run/codebox-tools`, rather than a shared Docker network, which would let unrelated
+  instances reach each other. Each launch gets a random token that only that container and the service know
+  (passed through the environment, never on a command line), so every request is attributed to an instance.
+- **Audit:** `~/.local/share/codebox/tools/service/audit/*.jsonl` gets one line per request, including refused ones.
+- **Lifecycle:** the service starts with the first instance that uses it and stops when the last one exits. It runs
+  from the codebox image as your user, with no capabilities, a read-only root filesystem and network access for
+  the downloads. After a codebox update it is restarted with the new image once no instance uses it. If it
+  cannot start, instances launch anyway; only agent installs are unavailable.
+- Set `TOOLS_AGENT_INSTALL=false` in `.env` (or `TOOLS_AGENT_INSTALL=false codebox`) to keep the store read-only
+  for agents with no way to request installs; ask them to tell you which tool they need instead.
 
 ## Updating OpenCode
 
@@ -885,6 +926,8 @@ The setup automatically adapts to each system's UID/GID:
 - `codebox-put`, `codebox-get`, `codebox-ls` - Share files through the exchange ([sharing files](#sharing-files-between-instances))
 - `exchange.py` - The exchange service
 - `tools-installer.py` - Installs tools into the [shared tools](#shared-tools) store (run by `codebox tools`)
+- `tools-service.py` - The tools service, which installs catalog tools on behalf of agents ([details](#agents-installing-tools))
+- `codebox-tools` - Agent-side client of the tools service (`codebox-tools install NAME[@VERSION]`)
 - `tools/recipes/` - Built-in tool recipes and the recipe format ([README](tools/recipes/README.md))
 - `wl-paste` - Clipboard helper installed into the image at `~/.local/bin/wl-paste`
 - `dotfiles/` - Shell configuration copied into the image (`docker.bashrc`)
@@ -902,7 +945,8 @@ The setup automatically adapts to each system's UID/GID:
 - `.env` file excluded from git
 - Workspace files and folders can be [hidden from the container](#hiding-workspace-paths)
 - Files are shared between instances only through an [audited exchange](#sharing-files-between-instances) that agents cannot bypass
-- The [shared tools](#shared-tools) store is read-only for agents; only `codebox tools` on the host writes to it
+- The [shared tools](#shared-tools) store is read-only for agents; only `codebox tools` on the host and the audited
+  [tools service](#agents-installing-tools), which installs checksummed catalog recipes only, write to it
 - No host Docker socket and no published ports (except `127.0.0.1:1455` with `--oauth`)
 - **Secrets are visible inside the container:** every variable in `.env` (API keys, `OPENCODE_SERVER_PASSWORD`)
   is passed to the container as an environment variable, and the mounted tool directories hold auth tokens. The

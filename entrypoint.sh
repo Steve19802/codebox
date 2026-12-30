@@ -50,6 +50,15 @@ if [ -n "${CODEBOX_EXCHANGE_TOKEN:-}" ]; then
     ) || echo "⚠️  Warning: could not store the exchange token for codebox-put/-get/-ls" >&2
 fi
 
+# And the tools service token used by codebox-tools
+if [ -n "${CODEBOX_TOOLS_TOKEN:-}" ]; then
+    (
+        umask 077
+        mkdir -p "$HOME/.codebox"
+        printf '%s' "$CODEBOX_TOOLS_TOKEN" > "$HOME/.codebox/tools-token"
+    ) || echo "⚠️  Warning: could not store the tools token for codebox-tools" >&2
+fi
+
 # Tell the agent about this instance (ephemeral container, what persists, which
 # codebox tools apply). Kept in the container's filesystem, never in the
 # workspace or a host-mounted config dir.

@@ -8,7 +8,8 @@ short-lived container that mounts it read-write at the SAME path (some tools
 embed their install path). Python standard library only.
 
 Usage:
-  tools-installer.py [--store DIR] [--recipes DIR[:DIR...]] COMMAND
+  tools-installer.py [--store DIR] [--recipes DIR[:DIR...]] [--require-recipe-checksum]
+                     [--keep-default] COMMAND
     install NAME[@VERSION] [--sha256 HASH]
     list [--json]            installed tools, versions, commands, default
     recipes [--json]         available recipes
@@ -18,6 +19,12 @@ Usage:
 --recipes is a colon-separated list of directories of <name>.toml files; a
 later directory overrides an earlier one by name (user recipes override the
 built-in ones). Missing directories are ignored.
+
+--require-recipe-checksum (always passed by tools-service.py for agent
+requests) refuses --sha256: the checksum must come from the recipe itself.
+--keep-default (also passed by the service) makes `install` leave an existing
+default version alone, so agents never change which version others get.
+`install` exits with status 3 when the version is already installed.
 
 Store layout:
   pkgs/<name>/<version>/   tool payload, immutable once installed
@@ -110,6 +117,10 @@ RECIPE_KEYS = {
 
 
 class Fail(Exception):
+    pass
+
+
+class AlreadyInstalled(Fail):
     pass
 
 
@@ -348,7 +359,20 @@ def parse_checksum_file(text, filename):
     return None
 
 
-def resolve_source(recipe, version, cli_sha):
+def recipe_has_checksum(recipe, version):
+    """True when the recipe itself can provide a checksum for version."""
+    return (version in recipe["checksums"] or "checksum_url" in recipe
+            or "github_release" in recipe)
+
+
+def no_checksum_hint(recipe, version, require_recipe):
+    if require_recipe:
+        return (f"the recipe must provide it ([checksums], checksum_url or github_release); ask the user "
+                f"to add it, or to run `codebox tools install {recipe['name']}@{version} --sha256 HASH`")
+    return "pass --sha256 HASH or add it to the recipe's [checksums] table"
+
+
+def resolve_source(recipe, version, cli_sha, require_recipe=False):
     """Return (url, file name, sha256, checksum source)."""
     values = placeholders(version)
     url = expand(recipe["url"], values, "url") if "url" in recipe else None
@@ -382,9 +406,10 @@ def resolve_source(recipe, version, cli_sha):
         digest = asset.get("digest") or ""
         if digest.startswith("sha256:") and SHA256_RE.fullmatch(digest[7:].lower()):
             return url, filename, digest[7:].lower(), f"GitHub release asset digest ({recipe['github_release']})"
-        raise Fail(f"GitHub asset {asset_name} has no sha256 digest; pass --sha256 HASH")
-    raise Fail(f"no checksum available for {recipe['name']} {version}; pass --sha256 HASH "
-               "or add it to the recipe's [checksums] table")
+        raise Fail(f"GitHub asset {asset_name} has no sha256 digest; "
+                   + no_checksum_hint(recipe, version, require_recipe))
+    raise Fail(f"no checksum available for {recipe['name']} {version}; "
+               + no_checksum_hint(recipe, version, require_recipe))
 
 
 # ---------------------------------------------------------------- unpacking
@@ -759,6 +784,8 @@ def parse_ref(ref, need_version):
 def cmd_install(args):
     name, version = parse_ref(args.ref, False)
     cli_sha = None
+    if args.sha256 and args.require_recipe_checksum:
+        raise Fail("--sha256 is not accepted here: the checksum must come from the recipe")
     if args.sha256:
         cli_sha = args.sha256.lower().removeprefix("sha256:")
         if not SHA256_RE.fullmatch(cli_sha):
@@ -771,13 +798,18 @@ def cmd_install(args):
         raise Fail(f"invalid version {version!r}")
     if recipe["arch"] and machine() not in recipe["arch"]:
         raise Fail(f"{name} is only available for {', '.join(recipe['arch'])} (this machine is {machine()})")
+    if args.require_recipe_checksum and not recipe_has_checksum(recipe, version):
+        raise Fail(f"recipe {name} provides no checksum for version {version}; "
+                   + no_checksum_hint(recipe, version, True))
 
     store = Store(args.store)
     store.lock()
     index = store.load()
     tool = index["tools"].get(name)
     if (tool and version in tool["versions"]) or os.path.lexists(store.p("pkgs", name, version)):
-        raise Fail(f"{name} {version} is already installed (remove it first with `remove {name}@{version}`)")
+        raise AlreadyInstalled(f"{name} {version} is already installed"
+                               + ("" if args.require_recipe_checksum
+                                  else f" (remove it first with `remove {name}@{version}`)"))
     for cmd in recipe["commands"]:
         owner = owner_of_command(index, cmd, exclude=name)
         if owner:
@@ -786,7 +818,8 @@ def cmd_install(args):
     work = store.mkwork()
     committed = []
     try:
-        url, filename, expected, source = resolve_source(recipe, version, cli_sha)
+        url, filename, expected, source = resolve_source(recipe, version, cli_sha,
+                                                         args.require_recipe_checksum)
         info(f"Installing {name} {version} (checksum from {source})")
         archive = os.path.join(work, "download", filename)
         os.mkdir(os.path.dirname(archive))
@@ -838,6 +871,7 @@ def cmd_install(args):
         committed.append(prefix)
 
         tool = index["tools"].setdefault(name, {"versions": {}})
+        kept_default = tool.get("default") if args.keep_default and tool.get("default") in tool["versions"] else None
         tool["description"] = recipe["description"]
         tool["notes"] = recipe["notes"]
         tool["versions"][version] = {
@@ -848,7 +882,7 @@ def cmd_install(args):
             "debs": dict(sorted(debs.items())),
             "recipe": find_recipes(args.recipes).get(name, ""),
         }
-        tool["default"] = version
+        tool["default"] = kept_default or version
         refresh_tool_summary(tool)
         store.save(index)
         committed = []
@@ -859,7 +893,11 @@ def cmd_install(args):
         raise
     finally:
         rmtree(work)
-    print(f"Installed {name} {version}: {', '.join(sorted(commands))} (default)")
+    if kept_default:
+        print(f"Installed {name} {version}: {', '.join(f'{c}@{version}' for c in sorted(commands))} "
+              f"(the default stays {kept_default})")
+    else:
+        print(f"Installed {name} {version}: {', '.join(sorted(commands))} (default)")
     if debs:
         print(f"  Ubuntu packages: {len(debs)} ({len(staged)} newly added to the store)")
 
@@ -959,6 +997,9 @@ def cmd_recipes(args):
             "default_version": r.get("default_version"),
             "commands": sorted(r["commands"]),
             "arch": r["arch"],
+            # Versions the recipe itself can verify (what agents may install)
+            "checksum_any_version": "checksum_url" in r or "github_release" in r,
+            "checksum_versions": sorted(r["checksums"]),
             "path": path,
             "installed": sorted(installed.get(name, {}).get("versions", {})),
         })
@@ -980,6 +1021,10 @@ def main(argv=None):
                                  description="Manage the codebox shared tools store.")
     ap.add_argument("--store", default=DEFAULT_STORE, help=f"store directory (default {DEFAULT_STORE})")
     ap.add_argument("--recipes", default=DEFAULT_RECIPES, help="colon-separated recipe directories")
+    ap.add_argument("--require-recipe-checksum", action="store_true",
+                    help="refuse --sha256: only checksums provided by the recipe are accepted")
+    ap.add_argument("--keep-default", action="store_true",
+                    help="install: keep the tool's current default version (a first version still becomes it)")
     sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND")
     p = sub.add_parser("install", help="install NAME[@VERSION]")
     p.add_argument("ref", metavar="NAME[@VERSION]")
@@ -1005,7 +1050,7 @@ def main(argv=None):
         if sys.stderr.isatty():
             sys.stderr.write("\n")
         print(f"Error: {e}", file=sys.stderr)
-        return 1
+        return 3 if isinstance(e, AlreadyInstalled) else 1
     except OSError as e:
         where = f": {e.filename}" if e.filename else ""
         print(f"Error: {e.strerror or e}{where}", file=sys.stderr)

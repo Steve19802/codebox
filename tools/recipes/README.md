@@ -7,8 +7,12 @@ A recipe tells `codebox tools install` how to download, verify and expose one to
 - **Your recipes** live in `~/.local/share/codebox/tools/recipes/`. A recipe there overrides a built-in one with
   the same name.
 
-Agents cannot change recipes: both directories are mounted read-only, and only `codebox tools` (run on the host)
-installs anything.
+Agents cannot change recipes: both directories are mounted read-only. Agents can install recipes themselves with
+`codebox-tools install NAME[@VERSION]`, after you approve the command. The tools service then runs the installer
+with the recipe as written. Agents cannot give a URL, a checksum or a command, and they cannot remove tools or change
+defaults. Only recipes that provide their own checksum for the requested version (`[checksums]`, `checksum_url` or
+`github_release`, see [Checksums](#checksums)) can be installed by agents. `--sha256` is only accepted from
+`codebox tools install` on the host.
 
 ## Example
 

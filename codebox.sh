@@ -53,7 +53,7 @@ read_env_value() {
 
 # Revision of the scripts baked into the image (must match the Dockerfile's
 # CODEBOX_IMAGE_REV); a mismatch triggers a rebuild so changes are picked up.
-CODEBOX_IMAGE_REV=7
+CODEBOX_IMAGE_REV=9
 
 # Lowercase a name and reduce it to a network alias: [a-z0-9-], no leading,
 # trailing or repeated dashes, at most 63 characters.
@@ -209,30 +209,47 @@ ensure_exchange() {
     return 1
 }
 
-# State for exchange_exit_cleanup (set by main once the token is written)
+# State for launch_exit_cleanup (set by main once the tokens are written)
 CLEANUP_NETWORK=""
 CLEANUP_TOKEN_FILE=""
+CLEANUP_TOOLS_TOKEN_FILE=""
+CLEANUP_TOOLS_SERVICE=false
 CLEANUP_CONTAINER_ID=""
 
-# EXIT trap: remove this instance's token and a container that was created but
-# never started; stop the exchange when no agent remains on the network, and
-# start it again if one appeared meanwhile.
-exchange_exit_cleanup() {
+# EXIT trap: remove this instance's tokens and a container that was created
+# but never started; stop the exchange when no agent remains on the network,
+# and the tools service when no agent uses it, starting either again if an
+# agent appeared meanwhile.
+launch_exit_cleanup() {
     trap - ERR
     set +e
     [ -n "$CLEANUP_TOKEN_FILE" ] && rm -f "$CLEANUP_TOKEN_FILE"
+    [ -n "$CLEANUP_TOOLS_TOKEN_FILE" ] && rm -f "$CLEANUP_TOOLS_TOKEN_FILE"
     if [ -n "$CLEANUP_CONTAINER_ID" ] \
         && [ "$(docker container inspect --format '{{.State.Status}}' "$CLEANUP_CONTAINER_ID" 2>/dev/null)" = "created" ]; then
         docker rm -f "$CLEANUP_CONTAINER_ID" >/dev/null 2>&1
     fi
-    [ -n "$CLEANUP_NETWORK" ] || return 0
-    local name="codebox-exchange-$CLEANUP_NETWORK"
-    if [ -z "$(list_agent_ids "$CLEANUP_NETWORK")" ] \
-        && docker container inspect "$name" >/dev/null 2>&1; then
-        docker stop "$name" >/dev/null 2>&1
-        if [ -n "$(list_agent_ids "$CLEANUP_NETWORK")" ]; then
-            _remove_container_wait "$name"
-            ensure_exchange "$CLEANUP_NETWORK" >/dev/null 2>&1
+    local name
+    if [ -n "$CLEANUP_NETWORK" ]; then
+        name="codebox-exchange-$CLEANUP_NETWORK"
+        if [ -z "$(list_agent_ids "$CLEANUP_NETWORK")" ] \
+            && docker container inspect "$name" >/dev/null 2>&1; then
+            docker stop "$name" >/dev/null 2>&1
+            if [ -n "$(list_agent_ids "$CLEANUP_NETWORK")" ]; then
+                _remove_container_wait "$name"
+                ensure_exchange "$CLEANUP_NETWORK" >/dev/null 2>&1
+            fi
+        fi
+    fi
+    if [ "$CLEANUP_TOOLS_SERVICE" = true ]; then
+        name="$TOOLS_SERVICE_NAME"
+        if [ -z "$(list_tools_agent_ids)" ] \
+            && docker container inspect "$name" >/dev/null 2>&1; then
+            docker stop -t 15 "$name" >/dev/null 2>&1
+            if [ -n "$(list_tools_agent_ids)" ]; then
+                _remove_container_wait "$name"
+                ensure_tools_service >/dev/null 2>&1
+            fi
         fi
     fi
     return 0
@@ -396,6 +413,254 @@ resolve_tools_store() {
     TOOLS_STORE_DIR="$TOOLS_ROOT/$platform"
 }
 
+# Tools service: a container that installs catalog tools into the store on
+# behalf of agents, which reach it through a UNIX socket in a shared directory
+# (no shared network, so unrelated instances cannot reach each other). Agents
+# using it carry the label codebox.tools_key=<key>, and their token is in
+# tokens/<key>.json.
+TOOLS_SERVICE_NAME="codebox-tools"
+TOOLS_SERVICE_DIR="$TOOLS_ROOT/service"
+TOOLS_SOCKET_CONTAINER_DIR="/run/codebox-tools"
+TOOLS_SOCKET_CONTAINER_PATH="$TOOLS_SOCKET_CONTAINER_DIR/tools.sock"
+# Settings of the service started by ensure_tools_service (set by main)
+TOOLS_SERVICE_IMAGE=""
+TOOLS_SERVICE_STORE=""
+TOOLS_SERVICE_BUILTIN=""
+
+# Print the full IDs of agent containers (running or created) using the service
+list_tools_agent_ids() {
+    docker ps -a -q --no-trunc --filter label=codebox.tools_key \
+        --filter status=running --filter status=created 2>/dev/null || true
+}
+
+# Remove token files (and leftover temporary files) whose key has no agent
+# container. Files younger than a minute are kept: a concurrent launch writes
+# its token just before creating its container.
+cleanup_stale_tools_tokens() {
+    local tokens_dir="$1" live file key
+    live=$(docker ps -a --filter label=codebox.tools_key \
+        --filter status=running --filter status=created \
+        --format '{{.Label "codebox.tools_key"}}' 2>/dev/null || true)
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        key=$(basename "$file")
+        key="${key%.json}"
+        grep -qxF "$key" <<< "$live" || rm -f "$file"
+    done < <(find "$tokens_dir" -maxdepth 1 -type f -mmin +1 2>/dev/null || true)
+}
+
+# Print $1 as a JSON string (quotes, backslashes and control characters escaped)
+_json_string() {
+    local s="$1" bs='\' q='"' i c hex
+    s="${s//"$bs"/"$bs$bs"}"
+    s="${s//"$q"/"$bs$q"}"
+    s="${s//$'\n'/"${bs}n"}"
+    s="${s//$'\t'/"${bs}t"}"
+    s="${s//$'\r'/"${bs}r"}"
+    for i in $(seq 1 31); do
+        printf -v hex '%02x' "$i"
+        printf -v c "\\x$hex"
+        [[ "$s" == *"$c"* ]] && s="${s//"$c"/"${bs}u00$hex"}"
+    done
+    printf '"%s"' "$s"
+}
+
+# Write the token file $1 (mode 600, atomically) for token $2, instance name
+# $3 and container workspace $4. Fails if the file already exists.
+write_tools_token() {
+    local file="$1" tmp
+    tmp="$(dirname "$file")/.tmp.$(basename "$file").$$"
+    [ ! -e "$file" ] || return 1
+    ( umask 077 && set -C \
+        && printf '{"token": %s, "instance": %s, "workspace": %s}\n' \
+            "$(_json_string "$2")" "$(_json_string "$3")" "$(_json_string "$4")" > "$tmp" ) 2>/dev/null \
+        && chmod 600 "$tmp" && mv -f "$tmp" "$file" && return 0
+    rm -f "$tmp"
+    return 1
+}
+
+# True when the tools service answers on its socket
+_tools_service_ready() {
+    [ -S "$TOOLS_SERVICE_DIR/run/tools.sock" ] \
+        && docker exec "$TOOLS_SERVICE_NAME" python3 -c "import socket; s = socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect('$TOOLS_SOCKET_CONTAINER_PATH')" >/dev/null 2>&1
+}
+
+# Make sure the tools service runs for store $TOOLS_SERVICE_STORE and answers
+# on its socket. A running service built from another image revision, or
+# writing to another store, is replaced when no agent other than container $1
+# uses it. Returns non-zero (after a warning) when this instance cannot use it.
+ensure_tools_service() {
+    local self_id="${1:-}" name="$TOOLS_SERVICE_NAME" info state="" rev store others _
+    info=$(docker container inspect --format '{{.State.Status}}|{{index .Config.Labels "codebox.image_rev"}}|{{index .Config.Labels "codebox.tools_store"}}' "$name" 2>/dev/null || true)
+    if [ -n "$info" ]; then
+        state="${info%%|*}"
+        rev="${info#*|}"
+        store="${rev#*|}"
+        rev="${rev%%|*}"
+        if [ "$state" != "running" ]; then
+            _remove_container_wait "$name" || true
+            state=""
+        elif [ "$rev" != "$CODEBOX_IMAGE_REV" ] || [ "$store" != "$TOOLS_SERVICE_STORE" ]; then
+            others=$(list_tools_agent_ids | grep -vxF "${self_id:-<none>}" || true)
+            if [ -z "$others" ]; then
+                echo "🔄 Restarting the tools service (image rev ${rev:-none} → $CODEBOX_IMAGE_REV, store ${store:-none} → $TOOLS_SERVICE_STORE)"
+                docker stop -t 15 "$name" >/dev/null 2>&1 || true
+                _remove_container_wait "$name" || true
+                state=""
+            elif [ "$store" != "$TOOLS_SERVICE_STORE" ]; then
+                echo "⚠️  Warning: the tools service writes to $store and is still used by other instances;"
+                echo "    this instance (store: $TOOLS_SERVICE_STORE) cannot install tools until they have all exited."
+                return 1
+            else
+                echo "⚠️  Warning: the tools service runs image rev ${rev:-none} (current: $CODEBOX_IMAGE_REV) and is still"
+                echo "    used by other instances; reusing it. It is replaced once they have all exited."
+            fi
+        fi
+    fi
+
+    if [ -z "$state" ]; then
+        # A socket left by a service that did not exit cleanly (unless a
+        # concurrent launch has just started a new one)
+        docker container inspect "$name" >/dev/null 2>&1 || rm -f "$TOOLS_SERVICE_DIR/run/tools.sock"
+        local proxy_args=() var
+        for var in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY GITHUB_TOKEN; do
+            [ -n "${!var:-}" ] && proxy_args+=(-e "$var")
+        done
+        if ! docker run -d --rm \
+                --name "$name" \
+                --init \
+                --label codebox.role=tools-service \
+                --label "codebox.image_rev=$CODEBOX_IMAGE_REV" \
+                --label "codebox.tools_store=$TOOLS_SERVICE_STORE" \
+                --label "codebox.tools_platform=$(basename "$TOOLS_SERVICE_STORE")" \
+                --user "$(id -u):$(id -g)" \
+                --cap-drop ALL \
+                --security-opt no-new-privileges \
+                --read-only \
+                --tmpfs /tmp \
+                -v "$TOOLS_SERVICE_STORE:$TOOLS_CONTAINER_DIR" \
+                -v "$TOOLS_SERVICE_BUILTIN:/opt/codebox/recipes/builtin:ro" \
+                -v "$TOOLS_ROOT/recipes:/opt/codebox/recipes/user:ro" \
+                -v "$TOOLS_SERVICE_DIR/run:$TOOLS_SOCKET_CONTAINER_DIR" \
+                -v "$TOOLS_SERVICE_DIR/tokens:/tokens:ro" \
+                -v "$TOOLS_SERVICE_DIR/audit:/audit" \
+                "${proxy_args[@]}" \
+                --entrypoint python3 \
+                "$TOOLS_SERVICE_IMAGE" /usr/local/lib/codebox/tools-service.py \
+                --socket "$TOOLS_SOCKET_CONTAINER_PATH" \
+                --tokens /tokens \
+                --audit /audit \
+                --store "$TOOLS_CONTAINER_DIR" \
+                --recipes /opt/codebox/recipes/builtin:/opt/codebox/recipes/user >/dev/null; then
+            # A concurrent launch may have started it first
+            if [ "$(docker container inspect --format '{{.State.Status}}' "$name" 2>/dev/null || true)" != "running" ]; then
+                echo "⚠️  Warning: could not start the tools service; agents cannot install tools in this session"
+                return 1
+            fi
+        fi
+    fi
+
+    for _ in $(seq 1 20); do
+        _tools_service_ready && return 0
+        [ "$(docker container inspect --format '{{.State.Status}}' "$name" 2>/dev/null || true)" = "running" ] || break
+        sleep 0.5
+    done
+    echo "⚠️  Warning: the tools service is not answering; agents cannot install tools in this session. Last log lines:"
+    docker logs --tail 20 "$name" 2>&1 || true
+    return 1
+}
+
+# codebox tools service status|stop
+tools_service_command() {
+    local sub="${1:-}" name="$TOOLS_SERVICE_NAME"
+    case "$sub" in
+        status)
+            local info agents
+            info=$(docker ps -a --filter "name=^${name}\$" \
+                --format '{{.Status}}|{{.Label "codebox.image_rev"}}|{{.Label "codebox.tools_store"}}' 2>/dev/null | head -n1 || true)
+            agents=$(docker ps -a --filter label=codebox.tools_key \
+                --filter status=running --filter status=created \
+                --format '{{.Names}}\t{{.Status}}' 2>/dev/null || true)
+            if [ -n "$info" ]; then
+                echo "Tools service: $name (${info%%|*})"
+                info="${info#*|}"
+                echo "  Image rev: ${info%%|*}"
+                echo "  Store:     ${info#*|}"
+            else
+                echo "Tools service: not running"
+            fi
+            echo "  Socket:    $TOOLS_SERVICE_DIR/run/tools.sock (agents: $TOOLS_SOCKET_CONTAINER_PATH)"
+            echo "  Audit:     $TOOLS_SERVICE_DIR/audit"
+            if [ -n "$agents" ]; then
+                echo "  Instances using it: $(grep -c . <<< "$agents")"
+                awk -F'\t' '{ printf "    %-28s %s\n", $1, $2 }' <<< "$agents"
+            else
+                echo "  Instances using it: 0"
+            fi
+            ;;
+        stop)
+            if ! docker container inspect "$name" >/dev/null 2>&1; then
+                echo "The tools service is not running."
+                return 0
+            fi
+            if [ -n "$(list_tools_agent_ids)" ]; then
+                echo "⚠️  Warning: instances using the tools service are still running; they cannot install tools until"
+                echo "    the next codebox launch starts it again"
+            fi
+            docker stop -t 15 "$name" >/dev/null 2>&1 || docker rm -f "$name" >/dev/null 2>&1 || true
+            echo "🛑 Stopped $name"
+            ;;
+        ""|-h|--help|help)
+            echo "Usage: codebox tools service status             Show the tools service and the instances using it"
+            echo "       codebox tools service stop               Stop the tools service (installed tools are kept)"
+            ;;
+        *)
+            exit_error "🛑 Error: unknown tools service command '$sub' (expected status or stop)"
+            ;;
+    esac
+}
+
+# codebox tools audit [--name TEXT] [--instance NAME] [--json]
+tools_audit_command() {
+    local name="" instance="" json=false files file
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --name) [ $# -ge 2 ] || exit_error "🛑 Error: --name requires a text"; name="$2"; shift 2 ;;
+            --instance) [ $# -ge 2 ] || exit_error "🛑 Error: --instance requires an instance name"; instance="$2"; shift 2 ;;
+            --json) json=true; shift ;;
+            *) exit_error "🛑 Error: unknown option for 'codebox tools audit': $1" ;;
+        esac
+    done
+    files=$(find "$TOOLS_SERVICE_DIR/audit" -maxdepth 1 -type f -name '*.jsonl' 2>/dev/null | sort || true)
+    if [ -z "$files" ]; then
+        echo "No audit log found under $TOOLS_SERVICE_DIR/audit"
+        return 0
+    fi
+    if command -v jq >/dev/null 2>&1; then
+        local filter='select(($instance == "" or .instance == $instance) and ($name == "" or ((.name // "") | tostring | contains($name))))'
+        if [ "$json" = true ]; then
+            while IFS= read -r file; do
+                jq -c --arg instance "$instance" --arg name "$name" "$filter" "$file"
+            done <<< "$files"
+        else
+            {
+                printf 'TIME\tINSTANCE\tACTION\tSTATUS\tNAME\tVERSION\tDETAIL\n'
+                while IFS= read -r file; do
+                    jq -r --arg instance "$instance" --arg name "$name" \
+                        "$filter"' | [(.time // "-"), (.instance // "-"), (.action // "-"), ((.status // "-") | tostring), (.name // "-"), ((.version // "-") | tostring), ((.error // .reason // .detail // "-") | tostring)] | @tsv' "$file"
+                done <<< "$files"
+            } | if command -v column >/dev/null 2>&1; then column -t -s $'\t'; else cat; fi
+        fi
+    else
+        local instance_re="" name_re=""
+        [ -n "$instance" ] && instance_re="\"instance\": ?\"$(_ere_escape "$instance")\""
+        [ -n "$name" ] && name_re="\"name\": ?\"[^\"]*$(_ere_escape "$name")"
+        while IFS= read -r file; do
+            grep -E -- "${instance_re:-.}" "$file" | grep -E -- "${name_re:-.}" || true
+        done <<< "$files"
+    fi
+}
+
 # codebox tools install|list|recipes|remove|default|path
 # Runs the installer in a short-lived container from the codebox image, with
 # the store mounted read-write at the path agents see it (read-only) at.
@@ -404,6 +669,14 @@ tools_command() {
     [ $# -gt 0 ] && shift
     case "$sub" in
         install|list|recipes|remove|default|path) ;;
+        service)
+            tools_service_command "$@"
+            return 0
+            ;;
+        audit)
+            tools_audit_command "$@"
+            return 0
+            ;;
         ""|-h|--help|help)
             echo "Usage: codebox tools recipes [--json]                List the recipes that can be installed"
             echo "       codebox tools install NAME[@VERSION] [--sha256 HASH]"
@@ -412,12 +685,16 @@ tools_command() {
             echo "       codebox tools default NAME@VERSION            Make VERSION the default of NAME"
             echo "       codebox tools remove NAME@VERSION             Remove an installed version"
             echo "       codebox tools path                            Print the store directory on the host"
-            echo "Agents see the store read-only at $TOOLS_CONTAINER_DIR (TOOLS_ENABLED in .env)."
+            echo "       codebox tools service status|stop             Show or stop the service agents install through"
+            echo "       codebox tools audit [--name TEXT] [--instance NAME] [--json]"
+            echo "                                                     Show what agents asked the service to install"
+            echo "Agents see the store read-only at $TOOLS_CONTAINER_DIR (TOOLS_ENABLED in .env) and can install"
+            echo "catalog tools with codebox-tools install NAME[@VERSION] (TOOLS_AGENT_INSTALL in .env)."
             echo "User recipes: $TOOLS_ROOT/recipes (override built-in recipes by name)"
             return 0
             ;;
         *)
-            exit_error "🛑 Error: unknown tools command '$sub' (expected install, list, recipes, remove, default or path)"
+            exit_error "🛑 Error: unknown tools command '$sub' (expected install, list, recipes, remove, default, path, service or audit)"
             ;;
     esac
 
@@ -458,7 +735,7 @@ tools_command() {
         run_args+=(-it -e TERM="${TERM:-xterm}")
     fi
     local var
-    for var in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; do
+    for var in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY GITHUB_TOKEN; do
         [ -n "${!var:-}" ] && run_args+=(-e "$var")
     done
 
@@ -736,7 +1013,9 @@ resolve_oc_state_instance_dir() {
 #        codebox exchange status|stop [NET]|audit [--net NET] [--alias A] [--name TEXT] [--json]
 #                           Manage the file exchange of PROJECT_NETWORK instances
 #        codebox tools recipes|install NAME[@VERSION]|list|default NAME@VERSION|remove NAME@VERSION|path
-#                           Manage the shared tools store (read-only for agents)
+#        codebox tools service status|stop, codebox tools audit [--name TEXT] [--instance NAME] [--json]
+#                           Manage the shared tools store (read-only for agents) and the
+#                           service agents install catalog tools through
 # Options:
 #   -n, --name NAME    Use NAME as the container root directory (temporary override)
 #   -u, --update       Rebuild docker and update OpenCode before starting container
@@ -894,6 +1173,7 @@ main() {
         echo "Usage: codebox [options] [tool-arguments]"
         echo "       codebox exchange status|stop [NET]|audit [--net NET] [--alias A] [--name TEXT] [--json]"
         echo "       codebox tools recipes|install NAME[@VERSION]|list|default NAME@VERSION|remove NAME@VERSION|path"
+        echo "       codebox tools service status|stop, codebox tools audit [--name TEXT] [--instance NAME] [--json]"
         echo "Options:"
         echo "  -n, --name NAME    Use NAME as the container root directory (temporary override)"
         echo "  -u, --update       Rebuild docker and update OpenCode before starting container"
@@ -921,7 +1201,8 @@ main() {
         echo "Exchange (set EXCHANGE_ENABLED in .env): file sharing on PROJECT_NETWORK, true (default) or false"
         echo "         manage it with: codebox exchange status|stop [NET]|audit"
         echo "Tools    (set TOOLS_ENABLED in .env): shared tools store, read-only at $TOOLS_CONTAINER_DIR, true (default) or false"
-        echo "         manage it with: codebox tools recipes|install|list|default|remove|path"
+        echo "         manage it with: codebox tools recipes|install|list|default|remove|path|service|audit"
+        echo "         agents install catalog tools (set TOOLS_AGENT_INSTALL in .env): true (default) or false"
         echo "---------------------------------------------------------------"
     fi
 
@@ -1337,6 +1618,16 @@ main() {
     if [ "$TOOLS_ENABLED_VALUE" != "true" ] && [ "$TOOLS_ENABLED_VALUE" != "false" ]; then
         exit_error "🛑 Error: TOOLS_ENABLED must be 'true' or 'false' (got: $TOOLS_ENABLED_VALUE)"
     fi
+    # Agents install catalog tools through the tools service.
+    # TOOLS_AGENT_INSTALL priority: 1. shell environment, 2. .env, 3. true
+    local TOOLS_AGENT_INSTALL_VALUE="${TOOLS_AGENT_INSTALL:-}"
+    if [ -z "$TOOLS_AGENT_INSTALL_VALUE" ]; then
+        TOOLS_AGENT_INSTALL_VALUE=$(read_env_value TOOLS_AGENT_INSTALL)
+    fi
+    TOOLS_AGENT_INSTALL_VALUE="${TOOLS_AGENT_INSTALL_VALUE:-true}"
+    if [ "$TOOLS_AGENT_INSTALL_VALUE" != "true" ] && [ "$TOOLS_AGENT_INSTALL_VALUE" != "false" ]; then
+        exit_error "🛑 Error: TOOLS_AGENT_INSTALL must be 'true' or 'false' (got: $TOOLS_AGENT_INSTALL_VALUE)"
+    fi
 
     # Ensure host directory for Antigravity CLI (agy) data persists across sessions
     if [ "$LAUNCHER" = "agy" ] && [ ! -d "$HOME/.gemini" ]; then
@@ -1599,6 +1890,24 @@ main() {
         fi
     fi
 
+    # The tools service lets agents install catalog tools into that store. A
+    # problem here only costs agent installs, not the launch. Not used when
+    # only printing the tool help.
+    local USE_TOOLS_SERVICE=false
+    if [ -n "$TOOLS_STORE" ] && [ "$TOOLS_AGENT_INSTALL_VALUE" = "true" ] && [ "$HELP_REQUESTED" != true ]; then
+        if [ -d "$OPENCODE_DOCKER_DIR/tools/recipes" ] \
+            && mkdir -p "$TOOLS_ROOT/recipes" "$TOOLS_SERVICE_DIR/run" "$TOOLS_SERVICE_DIR/tokens" "$TOOLS_SERVICE_DIR/audit" 2>/dev/null \
+            && chmod 700 "$TOOLS_SERVICE_DIR" "$TOOLS_SERVICE_DIR/run" "$TOOLS_SERVICE_DIR/tokens" "$TOOLS_SERVICE_DIR/audit" 2>/dev/null; then
+            USE_TOOLS_SERVICE=true
+            TOOLS_SERVICE_IMAGE="$IMAGE_NAME"
+            TOOLS_SERVICE_STORE="$TOOLS_STORE"
+            TOOLS_SERVICE_BUILTIN="$OPENCODE_DOCKER_DIR/tools/recipes"
+        else
+            echo "⚠️  Warning: could not prepare the tools service under $TOOLS_SERVICE_DIR; agents cannot install tools"
+            echo ""
+        fi
+    fi
+
     # Check if HOST_OPENCODE_CONFIG_DIR is set in .env
     local HOST_OPENCODE_CONFIG_DIR=$(read_env_value HOST_OPENCODE_CONFIG_DIR)
     if [ -n "$HOST_OPENCODE_CONFIG_DIR" ]; then
@@ -1652,7 +1961,7 @@ main() {
             if write_exchange_token "$TOKENS_DIR/$INSTANCE_ALIAS" "$EXCHANGE_TOKEN"; then
                 CLEANUP_NETWORK="$PROJECT_NETWORK_VALUE"
                 CLEANUP_TOKEN_FILE="$TOKENS_DIR/$INSTANCE_ALIAS"
-                trap exchange_exit_cleanup EXIT
+                trap launch_exit_cleanup EXIT
                 trap 'exit 129' HUP
                 trap 'exit 130' INT
                 trap 'exit 143' TERM
@@ -1667,6 +1976,33 @@ main() {
    Wait a minute and retry, or pick another one with --alias NAME"
             fi
         done
+    fi
+    local INSTANCE_NAME="${INSTANCE_ALIAS:-$WORKSPACE_NAME}"
+
+    # With the tools service: write this launch's token to tokens/<key>.json,
+    # which the service reads to identify callers; the container carries the
+    # key as a label. The token reaches the container only through the
+    # environment.
+    local TOOLS_TOKEN="" TOOLS_KEY=""
+    if [ "$USE_TOOLS_SERVICE" = true ]; then
+        cleanup_stale_tools_tokens "$TOOLS_SERVICE_DIR/tokens"
+        TOOLS_TOKEN=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+        TOOLS_KEY=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+        if [[ "$TOOLS_TOKEN" =~ ^[0-9a-f]{64}$ ]] && [[ "$TOOLS_KEY" =~ ^[0-9a-f]{32}$ ]] \
+            && write_tools_token "$TOOLS_SERVICE_DIR/tokens/$TOOLS_KEY.json" "$TOOLS_TOKEN" "$INSTANCE_NAME" "$CONTAINER_WORKDIR"; then
+            CLEANUP_TOOLS_TOKEN_FILE="$TOOLS_SERVICE_DIR/tokens/$TOOLS_KEY.json"
+            CLEANUP_TOOLS_SERVICE=true
+            trap launch_exit_cleanup EXIT
+            trap 'exit 129' HUP
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+        else
+            echo "⚠️  Warning: could not write a tools service token under $TOOLS_SERVICE_DIR/tokens; agents cannot install tools"
+            echo ""
+            USE_TOOLS_SERVICE=false
+            TOOLS_TOKEN=""
+            TOOLS_KEY=""
+        fi
     fi
 
     # Run the selected launcher with current directory as workspace
@@ -1689,6 +2025,9 @@ main() {
     fi
     if [ "$USE_EXCHANGE" = true ]; then
         echo "   Exchange: codebox-exchange (alias '${INSTANCE_ALIAS}' on '${PROJECT_NETWORK_VALUE}')"
+    fi
+    if [ "$USE_TOOLS_SERVICE" = true ]; then
+        echo "   Tools service: $TOOLS_SERVICE_NAME (agents can install catalog tools with codebox-tools)"
     fi
     echo "   Container path: $CONTAINER_WORKDIR"
     echo "   (UID=$USER_UID, GID=$USER_GID, CODEBOX_NAME=$CODEBOX_NAME, TZ=$TZ_VALUE)"
@@ -1732,6 +2071,9 @@ main() {
         if [ -n "$TOOLS_STORE" ]; then
             echo "   - [Tools]    ${TOOLS_STORE} → ${TOOLS_CONTAINER_DIR} (read-only)"
         fi
+        if [ "$USE_TOOLS_SERVICE" = true ]; then
+            echo "   - [ToolsSvc] ${TOOLS_SERVICE_DIR}/run → ${TOOLS_SOCKET_CONTAINER_DIR} (read-only, service socket)"
+        fi
         if [ "$OAUTH_ENABLED" = true ]; then
             echo "   OAuth callback: http://127.0.0.1:1455"
         fi
@@ -1764,7 +2106,7 @@ main() {
     # (its alias on a network, otherwise the workspace folder name).
     local EXPOSE_ARGS=(
         -e CODEBOX_SERVE_PORT=
-        -e CODEBOX_INSTANCE="${INSTANCE_ALIAS:-$WORKSPACE_NAME}"
+        -e CODEBOX_INSTANCE="$INSTANCE_NAME"
     )
     if [ "$EXPOSE_MODE" = true ]; then
         EXPOSE_ARGS=(
@@ -1846,6 +2188,19 @@ main() {
         )
     fi
 
+    # Tools service: socket directory and token (passed by name, so it never
+    # appears on a command line). Both variables are always set explicitly so
+    # values in .env cannot leak in.
+    local TOOLS_SERVICE_ARGS=(-e CODEBOX_TOOLS_SOCKET= -e CODEBOX_TOOLS_TOKEN=)
+    if [ "$USE_TOOLS_SERVICE" = true ]; then
+        TOOLS_SERVICE_ARGS=(
+            --label "codebox.tools_key=$TOOLS_KEY"
+            -e CODEBOX_TOOLS_TOKEN
+            -e CODEBOX_TOOLS_SOCKET="$TOOLS_SOCKET_CONTAINER_PATH"
+            -v "${TOOLS_SERVICE_DIR}/run:${TOOLS_SOCKET_CONTAINER_DIR}:ro"
+        )
+    fi
+
     # Build docker run command with common arguments
     local DOCKER_ARGS=(
         --rm -it
@@ -1866,6 +2221,7 @@ main() {
         -v "${HOST_OC_CACHE}:/home/${USERNAME}/.cache/opencode"
         "${CLAUDE_MOUNT_ARGS[@]}"
         "${TOOLS_MOUNT_ARGS[@]}"
+        "${TOOLS_SERVICE_ARGS[@]}"
         -e TERM="$TERM"
         -e COLORTERM="truecolor"
         "${DISPLAY_ARGS[@]}"
@@ -1911,24 +2267,34 @@ main() {
         OPENCODE_ARGS=(--standalone "${OPENCODE_ARGS[@]}")
     fi
 
-    if [ "$USE_EXCHANGE" != true ]; then
+    if [ "$USE_EXCHANGE" != true ] && [ "$USE_TOOLS_SERVICE" != true ]; then
         # Run the container
         docker run "${DOCKER_ARGS[@]}" "$IMAGE_NAME" "${OPENCODE_ARGS[@]}"
         return
     fi
 
-    # With the exchange: create the container first so it counts as an agent
-    # on the network, make sure the exchange runs, then start and attach. The
-    # token is passed by name so it never appears on a command line.
-    DOCKER_ARGS+=(
-        -e CODEBOX_EXCHANGE_TOKEN
-        -e EXCHANGE_PORT="$EXCHANGE_PORT_VALUE"
-    )
+    # With the exchange or the tools service: create the container first so
+    # it counts as one of their users, make sure they run, then start and
+    # attach. Tokens are passed by name so they never appear on a command line.
+    if [ "$USE_EXCHANGE" = true ]; then
+        DOCKER_ARGS+=(
+            -e CODEBOX_EXCHANGE_TOKEN
+            -e EXCHANGE_PORT="$EXCHANGE_PORT_VALUE"
+        )
+    fi
     local CONTAINER_ID
-    CONTAINER_ID=$(CODEBOX_EXCHANGE_TOKEN="$EXCHANGE_TOKEN" docker create "${DOCKER_ARGS[@]}" "$IMAGE_NAME" "${OPENCODE_ARGS[@]}") \
+    CONTAINER_ID=$(CODEBOX_EXCHANGE_TOKEN="$EXCHANGE_TOKEN" CODEBOX_TOOLS_TOKEN="$TOOLS_TOKEN" \
+        docker create "${DOCKER_ARGS[@]}" "$IMAGE_NAME" "${OPENCODE_ARGS[@]}") \
         || exit_error "🛑 Error: could not create the codebox container"
     CLEANUP_CONTAINER_ID="$CONTAINER_ID"
-    ensure_exchange "$PROJECT_NETWORK_VALUE" "$CONTAINER_ID" || true
+    if [ "$USE_EXCHANGE" = true ]; then
+        ensure_exchange "$PROJECT_NETWORK_VALUE" "$CONTAINER_ID" || true
+    fi
+    # Without the service, this instance's token is withdrawn so a service
+    # started later (or one writing to another store) rejects it
+    if [ "$USE_TOOLS_SERVICE" = true ] && ! ensure_tools_service "$CONTAINER_ID"; then
+        rm -f "$CLEANUP_TOOLS_TOKEN_FILE"
+    fi
 
     local CONTAINER_STATUS=0
     docker start -ai "$CONTAINER_ID" || CONTAINER_STATUS=$?

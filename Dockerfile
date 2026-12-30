@@ -309,6 +309,33 @@ COPY --chown=root:root tools/recipes/ /opt/codebox/recipes/builtin/
 RUN chmod 0644 /usr/local/lib/codebox/tools-installer.py \
  && chmod 0755 /opt/codebox /opt/codebox/recipes /opt/codebox/recipes/builtin \
  && chmod 0644 /opt/codebox/recipes/builtin/*.toml
+
+# ========================================
+# Copy the tools service (lets agents install recipes into the shared store;
+# run by codebox.sh in its own container) and the permission gates for
+# `codebox-tools install`. The gates are consent prompts only; the service is
+# the security boundary. Root-owned and read-only.
+#   - OpenCode v2: a managed policy in the system config dir forces an approval
+#     prompt every time (no "Allow always", denied when unattended). Written only
+#     for v2: v1 does not know the "policies" key. A trailing " *" also matches
+#     the bare command.
+#   - Claude Code: managed "ask" rules prompt even when a broader allow matches.
+# ========================================
+COPY --chown=root:root tools-service.py /usr/local/lib/codebox/tools-service.py
+RUN chmod 0644 /usr/local/lib/codebox/tools-service.py \
+ && if [ "${OPENCODE_CHANNEL}" = "v2" ]; then \
+      install -d -m 0755 /etc/opencode \
+      && printf '%s\n' '{"policies": [' \
+          '  {"action": "experimental.tool.auto", "resource": "shell:codebox-tools install *", "effect": "deny"},' \
+          '  {"action": "experimental.tool.auto", "resource": "shell:*/codebox-tools install *", "effect": "deny"}' \
+          ']}' > /etc/opencode/opencode.json \
+      && chmod 0644 /etc/opencode/opencode.json; \
+    fi \
+ && install -d -m 0755 /etc/claude-code \
+ && printf '%s\n' '{"permissions": {"ask": ["Bash(codebox-tools install *)", "Bash(codebox-tools install)"]}}' \
+      > /etc/claude-code/managed-settings.json \
+ && chmod 0644 /etc/claude-code/managed-settings.json
+
 # Shared tools go last on PATH: they never shadow image binaries, and
 # ~/.local/bin (prepended below) still wins for a deliberate user-level
 # install. Harmless when the store is not mounted.
@@ -355,6 +382,12 @@ RUN chmod +x /home/${USERNAME}/.local/bin/codebox-send
 # ========================================
 COPY --chown=${UID}:${GID} codebox-put codebox-get codebox-ls /home/${USERNAME}/.local/bin/
 RUN chmod +x /home/${USERNAME}/.local/bin/codebox-put /home/${USERNAME}/.local/bin/codebox-get /home/${USERNAME}/.local/bin/codebox-ls
+
+# ========================================
+# Copy the tools service client (install recipes into the shared tools store)
+# ========================================
+COPY --chown=${UID}:${GID} codebox-tools /home/${USERNAME}/.local/bin/codebox-tools
+RUN chmod +x /home/${USERNAME}/.local/bin/codebox-tools
 
 # ========================================
 # Copy codebox-context (describes this instance to the agent at startup)
@@ -416,10 +449,11 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 # ========================================
 # Revision of the scripts baked into the image (entrypoint.sh, codebox-send,
 # codebox-context, exchange.py and its clients, tools-installer.py and its
-# recipes, docker.bashrc). codebox.sh rebuilds the image when this differs from
-# its CODEBOX_IMAGE_REV.
+# recipes, tools-service.py, codebox-tools and the permission gates,
+# docker.bashrc). codebox.sh rebuilds the image when this differs from its
+# CODEBOX_IMAGE_REV.
 # ========================================
-ENV CODEBOX_IMAGE_REV=7
+ENV CODEBOX_IMAGE_REV=9
 
 # ========================================
 # Set OpenCode as the entrypoint
