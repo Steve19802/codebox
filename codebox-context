@@ -118,6 +118,18 @@ EOF
         fi
     fi
 
+    case "${CODEBOX_GPU:-}" in
+        nvidia)
+            echo "- An NVIDIA GPU is available (CUDA, OptiX, OpenGL/EGL and Vulkan through the host driver; check it with \`nvidia-smi\`). For Blender Cycles, set the Cycles preferences' \`compute_device_type\` to \`\"OPTIX\"\` (or \`\"CUDA\"\`), enable its devices, and set \`scene.cycles.device = \"GPU\"\`."
+            ;;
+        intel|amd|dri)
+            local vendor="A GPU"
+            [ "${CODEBOX_GPU}" = intel ] && vendor="An Intel GPU"
+            [ "${CODEBOX_GPU}" = amd ] && vendor="An AMD GPU"
+            echo "- ${vendor} is available as a device (\`/dev/dri\`), but the image has no drivers that use it (Mesa for OpenGL/Vulkan, Level Zero or ROCm for compute) unless a shared tool brings them. Without them, render on the CPU (Blender Cycles' default)."
+            ;;
+    esac
+
     if [ "${CODEBOX_TOOLS:-}" = "1" ]; then
         tools_section
     fi

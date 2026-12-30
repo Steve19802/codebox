@@ -460,7 +460,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 # docker.bashrc). codebox.sh rebuilds the image when this differs from its
 # CODEBOX_IMAGE_REV.
 # ========================================
-ENV CODEBOX_IMAGE_REV=14
+ENV CODEBOX_IMAGE_REV=15
 
 # ========================================
 # Set OpenCode as the entrypoint

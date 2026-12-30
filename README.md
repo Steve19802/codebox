@@ -7,6 +7,7 @@ A bash script that runs OpenCode in a Docker container. It dynamically mounts yo
 
 - **Run from anywhere** - Launch OpenCode from any project directory with automatic mounting
 - **Isolated workspace** - Of your files, only the current directory is mounted; the rest are tool data directories (see [Volume Mounts](#volume-mounts))
+- **Per-project settings** - A read-only `.codebox.env` in the project, for example to pass the GPU through (see [Project Settings](#project-settings))
 - **Hide workspace paths** - Keep secrets or private data out of the container with `--exclude` or `.codeboxignore` (see [Hiding Workspace Paths](#hiding-workspace-paths))
 - **Easy updates** - Update to the latest OpenCode version with `--update`
 - **Persistent data and state** - Auth tokens, history, and session data persist across container restarts
@@ -200,6 +201,8 @@ Tools    (set TOOLS_ENABLED in .env): shared tools store, read-only at /opt/code
          agents install catalog tools (set TOOLS_AGENT_INSTALL in .env): true (default) or false,
          up to TOOLS_MAX_SIZE (e.g. 50G, default unlimited), and propose recipes that you review
          with: codebox tools proposals|show|approve|reject
+GPU      (set GPU_ENABLED in .env or the project's .codebox.env): pass the GPU through, false (default)
+         or true; GPU_TYPE in .env picks how: auto (default), nvidia (NVIDIA Container Toolkit) or dri
 ---------------------------------------------------------------
 ```
 
@@ -274,6 +277,23 @@ certs/**/*.key
   `--cap-drop ALL` setup). With `ENABLE_DOCKER=true`, the inner Docker daemon still sees the hidden
   view, but this has not been audited as a hard boundary under Sysbox.
 
+### Project Settings
+
+A `.codebox.env` file at the workspace root holds settings for that project only:
+
+```bash
+# .codebox.env
+GPU_ENABLED=true
+```
+
+- Only these keys are honoured: `GPU_ENABLED` (see [GPU Access](#gpu-access)). Other keys and malformed lines are
+  ignored with a warning, so a project cannot turn on Docker access, networks or exposed ports.
+- Priority: a shell variable, then `.codebox.env`, then `.env`.
+- The file is read on the host at launch and mounted read-only, so the agent cannot change the next launch.
+  A symlink is ignored.
+- Commit it with the project if everyone working on it needs the same settings. A `.codebox.env` in a
+  repository you clone takes effect on its first launch.
+
 ## How It Works
 
 The `codebox` function:
@@ -339,6 +359,7 @@ OpenCode host directories use the `opencode2` suffix described above). `dev` is 
 | Current directory | `/${CODEBOX_NAME}/hostname/dirname` | Your project files (dynamic) |
 | Empty read-only mounts | Paths from `--exclude` / `.codeboxignore` | [Hidden workspace paths](#hiding-workspace-paths) |
 | `.codeboxignore` (read-only) | `/${CODEBOX_NAME}/hostname/dirname/.codeboxignore` | Only when the file exists |
+| `.codebox.env` (read-only) | `/${CODEBOX_NAME}/hostname/dirname/.codebox.env` | [Project settings](#project-settings), only when the file exists |
 | [`HOST_OPENCODE_CONFIG_DIR`](#opencode-config-directory) | `/home/dev/.config/opencode` | Settings, preferences (only when set) |
 | `~/.local/share/opencode` | `/home/dev/.local/share/opencode` | Auth tokens, logs, session database |
 | `~/.local/state/opencode` | `/home/dev/.local/state/opencode` | History, state (v1) |
@@ -531,6 +552,37 @@ How it works:
 - `ENABLE_DOCKER` can also be set from the shell, which takes precedence over `.env`: `ENABLE_DOCKER=true codebox`. Each setting has its own image (`opencode-dev:latest` without Docker, `opencode-dev:docker` with it), so switching between runs does not rebuild. Each image is built the first time it is needed. `codebox --update` rebuilds only the image for the current setting; to update both, run it once with each setting.
 - Without `DOCKER_DATA_VOLUME`, the inner daemon's images and containers are discarded when codebox exits. A data volume can be used by only one running codebox at a time.
 - Inner containers can bind-mount paths from inside codebox, such as the workspace (`$PWD`).
+
+### GPU Access
+
+Set `GPU_ENABLED=true` to pass the machine's GPU through, for example so Blender's Cycles renders on it. It is
+off by default. Set it per project in [`.codebox.env`](#project-settings), in `.env` for every project, or
+per launch: `GPU_ENABLED=true codebox`.
+
+How the GPU is passed depends on the machine. `GPU_TYPE` in `.env` (or the shell) chooses; it is a machine
+setting, so a project cannot set it:
+
+- `auto` (default): NVIDIA when the machine has an NVIDIA driver and the
+  [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/), otherwise the
+  `/dev/dri` devices (Intel, AMD).
+- `nvidia`: `--gpus all` with the compute, utility and graphics driver capabilities. The toolkit adds the host
+  driver's CUDA, OptiX, OpenGL, EGL and Vulkan libraries and `nvidia-smi` to the container.
+- `dri`: the `/dev/dri` devices (and `/dev/kfd` for AMD), with the container user added to the groups that own
+  them (`render`, `video`). This gives device access only; the drivers that use it (Mesa for OpenGL and Vulkan,
+  Level Zero or ROCm for compute) are not in the image.
+
+What works:
+
+- **NVIDIA:** Cycles with CUDA or OptiX. In a Blender script, set the Cycles preferences'
+  `compute_device_type` to `"OPTIX"` (or `"CUDA"`), enable the devices, and set `scene.cycles.device = "GPU"`.
+- **Intel:** Cycles GPU rendering (oneAPI) only supports Arc and newer integrated GPUs (Core Ultra), and needs
+  Intel's Level Zero runtime. Older integrated GPUs can only accelerate OpenGL (EEVEE, the viewport).
+- **EEVEE** needs an OpenGL context. Blender's official build gets it from an X display, even in background
+  mode; headless use with a GPU has not been tested yet.
+
+If no usable GPU is found, codebox warns and starts without one. `GPU_ENABLED` is ignored with
+`ENABLE_DOCKER=true`. GPU access lets the agent talk to the GPU driver directly, so enable it only for projects
+that need it.
 
 ### Timezone
 

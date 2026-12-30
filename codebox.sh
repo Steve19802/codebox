@@ -53,7 +53,7 @@ read_env_value() {
 
 # Revision of the scripts baked into the image (must match the Dockerfile's
 # CODEBOX_IMAGE_REV); a mismatch triggers a rebuild so changes are picked up.
-CODEBOX_IMAGE_REV=14
+CODEBOX_IMAGE_REV=15
 
 # Lowercase a name and reduce it to a network alias: [a-z0-9-], no leading,
 # trailing or repeated dashes, at most 63 characters.
@@ -1498,8 +1498,6 @@ build_exclude_args() {
             entries+=("$line")
         done < "$ignore_file"
     fi
-    [ ${#entries[@]} -eq 0 ] && [ ! -f "$ignore_file" ] && return 0
-
     real_ws=$(realpath "$workspace_dir" 2>/dev/null || readlink -f "$workspace_dir")
 
     for entry in "${entries[@]}"; do
@@ -1571,19 +1569,144 @@ build_exclude_args() {
         fi
     done
 
-    # A symlink is never mounted: Docker would mount its target, which the
-    # agent could point at any host file
-    if [ -L "$ignore_file" ]; then
-        echo "⚠️  Warning: .codeboxignore is a symlink; codebox ignores it and does not mount it read-only"
-    elif [ -f "$ignore_file" ]; then
-        local ignore_hidden=false
+    # Project files codebox reads at launch are mounted read-only so the
+    # container cannot change the next launch. A symlink is never mounted:
+    # Docker would mount its target, which the agent could point at any host file.
+    local project_file project_path hidden
+    for project_file in .codeboxignore "$PROJECT_SETTINGS_FILE"; do
+        project_path="$workspace_dir/$project_file"
+        if [ -L "$project_path" ]; then
+            echo "⚠️  Warning: $project_file is a symlink; codebox ignores it and does not mount it read-only"
+            continue
+        fi
+        [ -f "$project_path" ] || continue
+        hidden=false
         for rel in "${EXCLUDED_PATHS[@]}"; do
-            [ "$rel" = ".codeboxignore" ] && ignore_hidden=true
+            [ "$rel" = "$project_file" ] && hidden=true
         done
-        if [ "$ignore_hidden" = false ]; then
-            EXCLUDE_ARGS+=(-v "$ignore_file:$container_workdir/.codeboxignore:ro")
+        if [ "$hidden" = false ]; then
+            EXCLUDE_ARGS+=(-v "$project_path:$container_workdir/$project_file:ro")
+        fi
+    done
+}
+
+# Per-project settings: KEY=VALUE lines in .codebox.env at the project root,
+# read on the host at launch (the container sees the file read-only). Only
+# keys in PROJECT_SETTINGS_KEYS are honoured; they override .env, and a shell
+# variable overrides both.
+PROJECT_SETTINGS_FILE=".codebox.env"
+PROJECT_SETTINGS_KEYS=(GPU_ENABLED)
+
+# Warn once about lines of the project settings file that codebox ignores
+check_project_settings() {
+    local file="$1/$PROJECT_SETTINGS_FILE" line key known
+    [ -f "$file" ] && [ ! -L "$file" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        [ -z "$line" ] && continue
+        [[ "$line" == \#* ]] && continue
+        if [[ ! "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)= ]]; then
+            echo "⚠️  Warning: $PROJECT_SETTINGS_FILE: ignoring line '$line' (expected KEY=VALUE)"
+            continue
+        fi
+        key="${BASH_REMATCH[1]}"
+        known=false
+        for k in "${PROJECT_SETTINGS_KEYS[@]}"; do
+            [ "$k" = "$key" ] && known=true
+        done
+        if [ "$known" = false ]; then
+            echo "⚠️  Warning: $PROJECT_SETTINGS_FILE: ignoring $key (a project can only set: ${PROJECT_SETTINGS_KEYS[*]})"
+        fi
+    done < "$file"
+}
+
+# Print a key from the project settings file (empty if missing or not allowed),
+# unquoted like read_env_value
+read_project_value() {
+    local file="$1/$PROJECT_SETTINGS_FILE" key="$2" value k allowed=false
+    for k in "${PROJECT_SETTINGS_KEYS[@]}"; do
+        [ "$k" = "$key" ] && allowed=true
+    done
+    [ "$allowed" = true ] && [ -f "$file" ] && [ ! -L "$file" ] || return 0
+    value=$(grep -m1 "^[[:space:]]*${key}=" "$file" 2>/dev/null | cut -d= -f2- || true)
+    value="${value%$'\r'}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [ ${#value} -ge 2 ]; then
+        case "$value" in
+            \"*\"|\'*\') value="${value:1:${#value}-2}" ;;
+        esac
+    fi
+    printf '%s\n' "$value"
+}
+
+# Set GPU_ARGS (docker run arguments) and GPU_KIND (nvidia, intel, amd or dri)
+# for GPU_TYPE $1: auto (NVIDIA when the NVIDIA Container Toolkit can use it,
+# otherwise the /dev/dri render devices), nvidia or dri. Warns and leaves both
+# empty when no usable GPU is found.
+build_gpu_args() {
+    local type="$1" nvidia_gpu=false toolkit=false dev gid vendor
+    local gids=()
+    GPU_ARGS=()
+    GPU_KIND=""
+
+    if [ -e /dev/nvidiactl ] || [ -e /proc/driver/nvidia/version ]; then
+        nvidia_gpu=true
+    fi
+    if command -v nvidia-container-cli >/dev/null 2>&1 \
+        || command -v nvidia-container-runtime-hook >/dev/null 2>&1 \
+        || docker info --format '{{range $name, $_ := .Runtimes}}{{println $name}}{{end}}' 2>/dev/null | grep -qx nvidia; then
+        toolkit=true
+    fi
+    if [ "$type" = nvidia ] || { [ "$type" = auto ] && [ "$nvidia_gpu" = true ]; }; then
+        if [ "$nvidia_gpu" = true ] && [ "$toolkit" = true ]; then
+            # graphics adds the driver's OpenGL/EGL/Vulkan libraries, compute CUDA/OptiX
+            GPU_ARGS=(--gpus all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics)
+            GPU_KIND=nvidia
+            return 0
+        fi
+        if [ "$nvidia_gpu" = false ]; then
+            echo "⚠️  Warning: GPU_TYPE=nvidia but no NVIDIA driver was found on this machine"
+        else
+            echo "⚠️  Warning: found an NVIDIA GPU but not the NVIDIA Container Toolkit, which Docker needs to pass it"
+            echo "    through: https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/"
+        fi
+        if [ "$type" = nvidia ]; then
+            echo "    Starting without a GPU."
+            return 0
         fi
     fi
+
+    local nodes=()
+    for dev in /dev/dri/renderD* /dev/dri/card*; do
+        [ -c "$dev" ] && nodes+=("$dev")
+    done
+    if [ ${#nodes[@]} -eq 0 ]; then
+        echo "⚠️  Warning: GPU_ENABLED=true but this machine has no GPU devices (/dev/dri); starting without a GPU"
+        return 0
+    fi
+    GPU_ARGS=(--device /dev/dri)
+    vendor=$(cat /sys/class/drm/renderD128/device/vendor 2>/dev/null || true)
+    case "$vendor" in
+        0x8086) GPU_KIND=intel ;;
+        0x1002) GPU_KIND=amd ;;
+        *) GPU_KIND=dri ;;
+    esac
+    # AMD compute (ROCm/HIP) also needs the kernel fusion driver
+    if [ "$GPU_KIND" = amd ] && [ -c /dev/kfd ]; then
+        GPU_ARGS+=(--device /dev/kfd)
+        nodes+=(/dev/kfd)
+    fi
+    # With all capabilities dropped, access follows the device files' groups
+    # (render, video): add their host group IDs to the container user
+    for dev in "${nodes[@]}"; do
+        gid=$(stat -c %g "$dev" 2>/dev/null) || continue
+        [ "$gid" = 0 ] && continue
+        [[ " ${gids[*]} " == *" $gid "* ]] && continue
+        gids+=("$gid")
+        GPU_ARGS+=(--group-add "$gid")
+    done
 }
 
 # Set OC_STATE_INSTANCE_DIR (caller's local) to a host state directory private
@@ -1825,6 +1948,8 @@ main() {
         echo "         agents install catalog tools (set TOOLS_AGENT_INSTALL in .env): true (default) or false,"
         echo "         up to TOOLS_MAX_SIZE (e.g. 50G, default unlimited), and propose recipes that you review"
         echo "         with: codebox tools proposals|show|approve|reject"
+        echo "GPU      (set GPU_ENABLED in .env or the project's .codebox.env): pass the GPU through, false (default)"
+        echo "         or true; GPU_TYPE in .env picks how: auto (default), nvidia (NVIDIA Container Toolkit) or dri"
         echo "---------------------------------------------------------------"
     fi
 
@@ -2125,6 +2250,41 @@ main() {
             exit_error "🛑 Error: container runtime '$CODEBOX_RUNTIME_VALUE' is not registered with Docker.
    Available runtimes: $(echo $DOCKER_RUNTIMES)
    For Sysbox, install it from https://github.com/nestybox/sysbox and restart Docker."
+        fi
+    fi
+
+    # GPU access. GPU_ENABLED priority: 1. shell environment, 2. the project's
+    # .codebox.env, 3. .env, 4. false. GPU_TYPE says how this machine provides
+    # it (a machine setting, so not a project one): 1. shell, 2. .env, 3. auto
+    check_project_settings "$WORKSPACE_DIR"
+    local GPU_ENABLED_VALUE="${GPU_ENABLED:-}" GPU_SOURCE="shell"
+    if [ -z "$GPU_ENABLED_VALUE" ]; then
+        GPU_ENABLED_VALUE=$(read_project_value "$WORKSPACE_DIR" GPU_ENABLED)
+        GPU_SOURCE="$PROJECT_SETTINGS_FILE"
+    fi
+    if [ -z "$GPU_ENABLED_VALUE" ]; then
+        GPU_ENABLED_VALUE=$(read_env_value GPU_ENABLED)
+        GPU_SOURCE=".env"
+    fi
+    GPU_ENABLED_VALUE="${GPU_ENABLED_VALUE:-false}"
+    if [ "$GPU_ENABLED_VALUE" != "true" ] && [ "$GPU_ENABLED_VALUE" != "false" ]; then
+        exit_error "🛑 Error: GPU_ENABLED must be 'true' or 'false' (got: $GPU_ENABLED_VALUE from $GPU_SOURCE)"
+    fi
+    local GPU_TYPE_VALUE="${GPU_TYPE:-}"
+    if [ -z "$GPU_TYPE_VALUE" ]; then
+        GPU_TYPE_VALUE=$(read_env_value GPU_TYPE)
+    fi
+    GPU_TYPE_VALUE="${GPU_TYPE_VALUE:-auto}"
+    case "$GPU_TYPE_VALUE" in
+        auto|nvidia|dri) ;;
+        *) exit_error "🛑 Error: GPU_TYPE must be 'auto', 'nvidia' or 'dri' (got: $GPU_TYPE_VALUE)" ;;
+    esac
+    local GPU_ARGS=() GPU_KIND=""
+    if [ "$GPU_ENABLED_VALUE" = "true" ] && [ "$HELP_REQUESTED" != true ]; then
+        if [ "$ENABLE_DOCKER" = "true" ]; then
+            echo "⚠️  Warning: GPU_ENABLED=true is not supported with ENABLE_DOCKER=true (Sysbox); starting without a GPU"
+        else
+            build_gpu_args "$GPU_TYPE_VALUE"
         fi
     fi
 
@@ -2710,6 +2870,13 @@ main() {
     if [ "$ENABLE_DOCKER" = "true" ]; then
         echo "   Docker: private daemon inside the container (isolated from the host)"
     fi
+    if [ -n "$GPU_KIND" ]; then
+        case "$GPU_KIND" in
+            nvidia) echo "   GPU: NVIDIA, through the NVIDIA Container Toolkit (GPU_ENABLED from $GPU_SOURCE)" ;;
+            intel|amd) echo "   GPU: ${GPU_KIND^} (/dev/dri) (GPU_ENABLED from $GPU_SOURCE)" ;;
+            *) echo "   GPU: /dev/dri (GPU_ENABLED from $GPU_SOURCE)" ;;
+        esac
+    fi
     
     # Labels let codebox find the instances on a network (aliases, exchange use)
     local NETWORK_ARGS=()
@@ -2760,6 +2927,7 @@ main() {
         -e CODEBOX_DOCKER="$([ "$ENABLE_DOCKER" = true ] && echo 1 || true)"
         -e CODEBOX_DOCKER_PERSISTENT="$([ "$ENABLE_DOCKER" = true ] && [ -n "$DOCKER_DATA_VOLUME" ] && echo 1 || true)"
         -e CODEBOX_OPENCODE_CONFIG="$([ -n "$HOST_OPENCODE_CONFIG_DIR" ] && echo host || echo ephemeral)"
+        -e CODEBOX_GPU="$GPU_KIND"
     )
 
     echo "---------------------------------------------------------------"
@@ -2831,6 +2999,7 @@ main() {
     local DOCKER_ARGS=(
         --rm -it
         "${RUNTIME_ARGS[@]}"
+        "${GPU_ARGS[@]}"
         "${NETWORK_ARGS[@]}"
         --env-file "$OPENCODE_DOCKER_DIR/.env"
         "${EXPOSE_ARGS[@]}"
