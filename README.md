@@ -273,9 +273,12 @@ certs/**/*.key
 - **Git-tracked paths:** inside the container, git reports hidden tracked files as deleted. codebox
   warns at startup; do not commit those deletions from inside the container. Hiding untracked or
   git-ignored paths avoids this entirely.
+- At startup the container checks that every hidden path is empty and refuses to start otherwise.
 - The protection relies on the container lacking the privileges to unmount (the default
-  `--cap-drop ALL` setup). With `ENABLE_DOCKER=true`, the inner Docker daemon still sees the hidden
-  view, but this has not been audited as a hard boundary under Sysbox.
+  `--cap-drop ALL` setup). With `ENABLE_DOCKER=true`, Sysbox can place the workspace mount over the
+  hidden mounts, so the entrypoint (still root at that point) hides any visible path again before
+  dropping to your user. The inner Docker daemon sees the hidden view, but this has not been audited
+  as a hard boundary under Sysbox.
 
 ### Project Settings
 
@@ -293,6 +296,35 @@ GPU_ENABLED=true
   A symlink is ignored.
 - Commit it with the project if everyone working on it needs the same settings. A `.codebox.env` in a
   repository you clone takes effect on its first launch.
+
+### Session History Isolation
+
+By default each workspace sees only its own session history, so an agent cannot read conversations from your other
+projects. Set `HISTORY_ISOLATION=shared` in `.env` (or the shell) to share the history of all projects, as before.
+
+- **OpenCode**: each workspace gets its own data directory (session database, snapshots) at
+  `~/.local/share/codebox/history/<folder>-<checksum>/opencode` (`opencode2` with v2). Its state directory
+  (prompt history, recent files, tabs) is per workspace too, for v1 as well as v2.
+- **Claude Code**: `~/.claude` stays shared (credentials, settings, plugins, skills), but its history paths
+  (`projects/`, `history.jsonl`, `sessions/`, `file-history/`, `todos/`, `plans/`, `paste-cache/`,
+  `shell-snapshots/`, `session-env/`) are covered with the workspace's own, at `.../history/<folder>-<checksum>/claude`.
+  `~/.claude.json` stays shared.
+- **First launch**: codebox copies the workspace's existing history out of the shared stores: the sessions whose
+  directory is the workspace or inside it, and the Claude Code project folders (sessions and memories) and prompt
+  history of the workspace and its subfolders. The shared stores are never changed, so switching back to `shared`
+  shows everything as before (without what was added while isolated). Prompt history in an existing per-workspace
+  OpenCode state directory is cleared once, because it was seeded from the shared one and records no project.
+  Copies made before subfolders were included are completed once at the next launch, without overwriting anything.
+- The copy is made once: sessions or memories written later to the shared stores (by `HISTORY_ISOLATION=shared` or
+  a container started before isolation) are not picked up.
+- **Logins stay shared**: OpenCode's `auth.json` is mounted from the shared data directory, and Claude Code's
+  credentials live in the shared `~/.claude`. Credentials OpenCode v2 keeps in its database are copied at the
+  first launch, so a login made later in one workspace may need repeating in another.
+- Two instances on the same workspace share its history. The workspace is identified by its host path, so a moved
+  or renamed folder starts a new copy.
+- At startup the container checks a marker in each private history directory and refuses to start if the shared
+  store shows through instead.
+- agy (`~/.gemini`) is not isolated.
 
 ## How It Works
 
@@ -361,12 +393,15 @@ OpenCode host directories use the `opencode2` suffix described above). `dev` is 
 | `.codeboxignore` (read-only) | `/${CODEBOX_NAME}/hostname/dirname/.codeboxignore` | Only when the file exists |
 | `.codebox.env` (read-only) | `/${CODEBOX_NAME}/hostname/dirname/.codebox.env` | [Project settings](#project-settings), only when the file exists |
 | [`HOST_OPENCODE_CONFIG_DIR`](#opencode-config-directory) | `/home/dev/.config/opencode` | Settings, preferences (only when set) |
-| `~/.local/share/opencode` | `/home/dev/.local/share/opencode` | Auth tokens, logs, session database |
-| `~/.local/state/opencode` | `/home/dev/.local/state/opencode` | History, state (v1) |
-| `~/.local/state/opencode2/instances/<folder>-<checksum>` | `/home/dev/.local/state/opencode` | Per-workspace state (v2, see [Multiple instances](#opencode-v2-beta)); `locks/` stays shared |
+| `~/.local/share/codebox/history/<folder>-<checksum>/opencode` | `/home/dev/.local/share/opencode` | This workspace's session database, logs ([history isolation](#session-history-isolation), the default) |
+| `~/.local/share/opencode/auth.json` | `/home/dev/.local/share/opencode/auth.json` | Shared auth tokens (with history isolation) |
+| `~/.local/share/opencode` | `/home/dev/.local/share/opencode` | Auth tokens, logs, session database of all projects (only with `HISTORY_ISOLATION=shared`) |
+| `~/.local/state/opencode` | `/home/dev/.local/state/opencode` | History, state (v1 with `HISTORY_ISOLATION=shared`) |
+| `~/.local/state/opencode2/instances/<folder>-<checksum>` | `/home/dev/.local/state/opencode` | Per-workspace state (v2, and v1 with history isolation; see [Multiple instances](#opencode-v2-beta)); `locks/` stays shared |
 | `~/.cache/opencode` | `/home/dev/.cache/opencode` | Cache |
 | `~/.gemini` | `/home/dev/.gemini` | agy settings, history, auth (only with `--agy`) |
 | `~/.claude` | `/home/dev/.claude` | Claude Code config, credentials, sessions (only when `ENABLE_CLAUDE_CLI=true`) |
+| `~/.local/share/codebox/history/<folder>-<checksum>/claude/*` | `/home/dev/.claude/{projects,history.jsonl,...}` | This workspace's Claude Code history ([history isolation](#session-history-isolation); only when `ENABLE_CLAUDE_CLI=true`) |
 | `~/.claude.json` | `/home/dev/.claude.json` | Claude Code app state/onboarding (only when `ENABLE_CLAUDE_CLI=true`; not used with a [custom config directory](#claude-code-cli)) |
 | Wayland socket, `/tmp/.X11-unix`, X11 cookie | Same paths / `/tmp/.codebox.Xauthority` | [Clipboard](#clipboard) (per `DISPLAY_FORWARDING`) |
 | Docker volume `DOCKER_DATA_VOLUME` | `/var/lib/docker` | Inner Docker data (only with `ENABLE_DOCKER=true` and the volume set) |

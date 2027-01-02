@@ -53,7 +53,7 @@ read_env_value() {
 
 # Revision of the scripts baked into the image (must match the Dockerfile's
 # CODEBOX_IMAGE_REV); a mismatch triggers a rebuild so changes are picked up.
-CODEBOX_IMAGE_REV=15
+CODEBOX_IMAGE_REV=18
 
 # Lowercase a name and reduce it to a network alias: [a-z0-9-], no leading,
 # trailing or repeated dashes, at most 63 characters.
@@ -1731,12 +1731,12 @@ build_gpu_args() {
 # history, recent models, open session tabs) persists per project; a numbered
 # slot is used when a running container already mounts it. Files missing from
 # the instance are seeded from the project's main slot, or from the shared
-# state root.
+# state root. With isolate=true only settings (no prompt history, recent
+# files or tabs, which span projects) are seeded from the shared state root.
 resolve_oc_state_instance_dir() {
-    local state_root="$1" workspace_dir="$2" workspace_name="$3"
-    local slug key base dir n=1 mounted file seed_src
-    slug=$(printf '%s' "$workspace_name" | tr -c 'A-Za-z0-9._-' '_')
-    key="${slug}-$(printf '%s' "$workspace_dir" | cksum | cut -d' ' -f1)"
+    local state_root="$1" workspace_dir="$2" workspace_name="$3" isolate="${4:-false}"
+    local key base dir n=1 mounted file seed_src seed_files
+    key=$(workspace_history_key "$workspace_dir" "$workspace_name")
     base="$state_root/instances/$key"
     mounted=$(docker ps -q 2>/dev/null \
         | xargs -r docker inspect --format '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' 2>/dev/null || true)
@@ -1750,8 +1750,19 @@ resolve_oc_state_instance_dir() {
         seed_src="$base"
     fi
     mkdir -p "$dir"
-    for file in kv.json model.json prompt-history.jsonl frecency.jsonl \
-            latest/tui/tabs.json latest/tui/session-list.json latest/tui/highlights.json; do
+    seed_files=(kv.json model.json prompt-history.jsonl frecency.jsonl
+        latest/tui/tabs.json latest/tui/session-list.json latest/tui/highlights.json)
+    if [ "$isolate" = true ]; then
+        if [ "$seed_src" = "$state_root" ]; then
+            seed_files=(kv.json model.json latest/tui/highlights.json)
+            # Nothing from other projects was copied, so nothing to clean
+            [ -e "$dir/prompt-history.jsonl" ] || [ -e "$dir/frecency.jsonl" ] \
+                || [ -e "$dir/latest/tui/tabs.json" ] || : > "$dir/.codebox-isolated"
+        else
+            seed_files+=(.codebox-isolated)
+        fi
+    fi
+    for file in "${seed_files[@]}"; do
         if [ -f "$seed_src/$file" ] && [ ! -e "$dir/$file" ]; then
             mkdir -p "$(dirname "$dir/$file")"
             cp -p "$seed_src/$file" "$dir/$file"
@@ -1761,6 +1772,165 @@ resolve_oc_state_instance_dir() {
     # not create them as root)
     mkdir -p "$dir/locks" "$state_root/locks"
     OC_STATE_INSTANCE_DIR="$dir"
+}
+
+# Print the per-workspace key: <folder name>-<checksum of the host path>
+workspace_history_key() {
+    local slug
+    slug=$(printf '%s' "$2" | tr -c 'A-Za-z0-9._-' '_')
+    printf '%s-%s' "$slug" "$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+}
+
+# Run history-migrate.py (baked into IMAGE) in a short-lived container, as
+# the user with no capabilities and no network. Arguments: mounts as
+# SRC:DST pairs, then "--", then the script's arguments.
+_history_migrate() {
+    local image="$1" mounts=()
+    shift
+    while [ $# -gt 0 ] && [ "$1" != "--" ]; do
+        mounts+=(-v "$1")
+        shift
+    done
+    shift
+    docker run --rm \
+        --user "$(id -u):$(id -g)" \
+        --cap-drop ALL \
+        --security-opt no-new-privileges \
+        --network none \
+        "${mounts[@]}" \
+        --entrypoint python3 \
+        "$image" -I /usr/local/lib/codebox/history-migrate.py "$@"
+}
+
+# Write DIR/.codebox-history with the history key; entrypoint.sh refuses to
+# start unless every private history mount shows it. Rewritten at each
+# launch so age-based cleanups (Claude Code) never remove it.
+_history_mark() {
+    printf '%s\n' "$HISTORY_KEY" > "$1/.codebox-history"
+}
+
+# HISTORY_ISOLATION=workspace: give this workspace private copies of its
+# OpenCode data dir and Claude Code history, copied once from the shared host
+# stores (which are left untouched), and set the mount arguments. Sets the
+# caller's HISTORY_KEY, HISTORY_DIR, OC_DATA_MOUNT_ARGS,
+# CLAUDE_HISTORY_MOUNT_ARGS and HISTORY_CHECK_DIRS (container paths whose
+# marker entrypoint.sh checks). Logins stay shared: auth.json is mounted from
+# the shared data dir, and Claude Code's credentials and settings stay in the
+# shared config dir.
+prepare_history_isolation() {
+    local image="$1" claude_src="$2"
+    local home="/home/${USERNAME}" oc_private claude_private tmp file d
+
+    HISTORY_KEY=$(workspace_history_key "$WORKSPACE_DIR" "$(basename "$WORKSPACE_DIR")")
+    HISTORY_DIR="$HOME/.local/share/codebox/history/$HISTORY_KEY"
+    mkdir -p "$HISTORY_DIR"
+    chmod 700 "$HOME/.local/share/codebox/history" "$HISTORY_DIR"
+
+    # State dir created before isolation: seeded from the shared state
+    if [ -n "$OC_STATE_INSTANCE_DIR" ] && [ ! -e "$OC_STATE_INSTANCE_DIR/.codebox-isolated" ]; then
+        _history_migrate "$image" "$OC_STATE_INSTANCE_DIR:/state" -- state /state "$CONTAINER_WORKDIR" \
+            || exit_error "🛑 Error: could not clean the OpenCode state in $OC_STATE_INSTANCE_DIR
+   Set HISTORY_ISOLATION=shared to start without history isolation."
+        : > "$OC_STATE_INSTANCE_DIR/.codebox-isolated"
+    fi
+
+    # OpenCode data dir. Migrated into a temporary dir and renamed, so a
+    # concurrent launch or an interrupted copy never leaves a partial one.
+    oc_private="$HISTORY_DIR/opencode${OC_DIR_SUFFIX}"
+    if [ ! -e "$oc_private/.codebox-history" ]; then
+        echo "📚 Copying this workspace's OpenCode history out of the shared store (one time)..."
+        tmp="$HISTORY_DIR/.opencode${OC_DIR_SUFFIX}.tmp.$$"
+        rm -rf "$tmp"
+        mkdir -p "$tmp"
+        if ! _history_migrate "$image" "$HOST_OC_DATA:/src" "$tmp:/dst" -- opencode /src /dst "$CONTAINER_WORKDIR"; then
+            rm -rf "$tmp"
+            exit_error "🛑 Error: could not copy this workspace's OpenCode history from $HOST_OC_DATA
+   Set HISTORY_ISOLATION=shared to start without history isolation."
+        fi
+        _history_mark "$tmp"
+        # A dir without the marker is not one of ours: keep it aside
+        if [ -e "$oc_private" ] && [ ! -e "$oc_private/.codebox-history" ]; then
+            mv "$oc_private" "$oc_private.old.$$"
+        fi
+        if [ -e "$oc_private" ]; then
+            rm -rf "$tmp"
+        else
+            mv "$tmp" "$oc_private"
+        fi
+        echo ""
+    fi
+    _history_mark "$oc_private"
+    OC_DATA_MOUNT_ARGS=(-v "${oc_private}:${home}/.local/share/opencode")
+    HISTORY_CHECK_DIRS="${home}/.local/share/opencode"
+    # Shared logins. Mount points are created here so Docker does not create
+    # them as root.
+    for file in auth.json mcp-auth.json; do
+        if [ "$file" = auth.json ] && [ ! -e "$HOST_OC_DATA/$file" ]; then
+            (umask 077; printf '{}\n' > "$HOST_OC_DATA/$file")
+        fi
+        if [ -f "$HOST_OC_DATA/$file" ]; then
+            [ -f "$oc_private/$file" ] || (umask 077; : > "$oc_private/$file")
+            OC_DATA_MOUNT_ARGS+=(-v "$HOST_OC_DATA/$file:${home}/.local/share/opencode/$file")
+        fi
+    done
+
+    # Claude Code: the config dir stays shared; its history paths are covered
+    # with per-workspace ones. A custom config dir gets its own copy.
+    CLAUDE_HISTORY_MOUNT_ARGS=()
+    [ -n "$claude_src" ] || return 0
+    if [ "$claude_src" = "$HOME/.claude" ]; then
+        claude_private="$HISTORY_DIR/claude"
+    else
+        claude_private="$HISTORY_DIR/claude-$(printf '%s' "$claude_src" | cksum | cut -d' ' -f1)"
+    fi
+    # Revision of the Claude Code copy: a copy made by an older revision is
+    # completed once (rev 2 added the workspace's subdirectories).
+    local claude_copy_rev=2
+    if [ -e "$claude_private/.codebox-history" ] \
+            && [ "$(cat "$claude_private/.codebox-copy-rev" 2>/dev/null)" != "$claude_copy_rev" ]; then
+        echo "📚 Adding this workspace's subfolder Claude Code history from the shared store (one time)..."
+        _history_migrate "$image" "$claude_src:/src:ro" "$claude_private:/dst" "$WORKSPACE_DIR:$CONTAINER_WORKDIR:ro" \
+            -- claude /src /dst "$CONTAINER_WORKDIR" \
+            || exit_error "🛑 Error: could not copy this workspace's Claude Code history from $claude_src
+   Set HISTORY_ISOLATION=shared to start without history isolation."
+        printf '%s\n' "$claude_copy_rev" > "$claude_private/.codebox-copy-rev"
+        echo ""
+    fi
+    if [ ! -e "$claude_private/.codebox-history" ]; then
+        echo "📚 Copying this workspace's Claude Code history out of the shared store (one time)..."
+        tmp="$HISTORY_DIR/.$(basename "$claude_private").tmp.$$"
+        rm -rf "$tmp"
+        mkdir -p "$tmp"
+        if ! _history_migrate "$image" "$claude_src:/src:ro" "$tmp:/dst" "$WORKSPACE_DIR:$CONTAINER_WORKDIR:ro" \
+                -- claude /src /dst "$CONTAINER_WORKDIR"; then
+            rm -rf "$tmp"
+            exit_error "🛑 Error: could not copy this workspace's Claude Code history from $claude_src
+   Set HISTORY_ISOLATION=shared to start without history isolation."
+        fi
+        _history_mark "$tmp"
+        printf '%s\n' "$claude_copy_rev" > "$tmp/.codebox-copy-rev"
+        # A dir without the marker is not one of ours: keep it aside
+        if [ -e "$claude_private" ] && [ ! -e "$claude_private/.codebox-history" ]; then
+            mv "$claude_private" "$claude_private.old.$$"
+        fi
+        if [ -e "$claude_private" ]; then
+            rm -rf "$tmp"
+        else
+            mv "$tmp" "$claude_private"
+        fi
+        echo ""
+    fi
+    _history_mark "$claude_private"
+    for d in projects sessions shell-snapshots paste-cache file-history todos plans session-env; do
+        mkdir -p "$claude_private/$d" "$claude_src/$d"
+        _history_mark "$claude_private/$d"
+        CLAUDE_HISTORY_MOUNT_ARGS+=(-v "$claude_private/$d:${home}/.claude/$d")
+        HISTORY_CHECK_DIRS="$HISTORY_CHECK_DIRS"$'\n'"${home}/.claude/$d"
+    done
+    [ -e "$claude_private/history.jsonl" ] || (umask 077; : > "$claude_private/history.jsonl")
+    [ -e "$claude_src/history.jsonl" ] || (umask 077; : > "$claude_src/history.jsonl")
+    CLAUDE_HISTORY_MOUNT_ARGS+=(-v "$claude_private/history.jsonl:${home}/.claude/history.jsonl")
+    CLAUDE_HISTORY_PRIVATE="$claude_private"
 }
 
 # OpenCode Docker script - run from any directory
@@ -2117,13 +2287,28 @@ main() {
         echo ""
     fi
 
+    # Session history visible to this instance: workspace = only this
+    # workspace's (per-workspace copies, see prepare_history_isolation),
+    # shared = every project's. Priority: 1. shell environment, 2. .env,
+    # 3. workspace
+    local HISTORY_ISOLATION_VALUE="${HISTORY_ISOLATION:-}"
+    if [ -z "$HISTORY_ISOLATION_VALUE" ]; then
+        HISTORY_ISOLATION_VALUE=$(read_env_value HISTORY_ISOLATION)
+    fi
+    HISTORY_ISOLATION_VALUE="${HISTORY_ISOLATION_VALUE:-workspace}"
+    if [ "$HISTORY_ISOLATION_VALUE" != "workspace" ] && [ "$HISTORY_ISOLATION_VALUE" != "shared" ]; then
+        exit_error "🛑 Error: HISTORY_ISOLATION must be 'workspace' or 'shared' (got: $HISTORY_ISOLATION_VALUE)"
+    fi
+
     # OpenCode v2 gets a per-instance state directory so concurrent containers
     # do not fight over the background service registration (service.json).
-    # The lock directory stays shared, as before.
+    # With history isolation, v1 gets one too, so prompt history stays per
+    # workspace. The lock directory stays shared, as before.
     local OC_STATE_INSTANCE_DIR=""
     local STATE_MOUNT_ARGS=(-v "${HOST_OC_STATE}:/home/${USERNAME}/.local/state/opencode")
-    if [ "$OPENCODE_CHANNEL" = "v2" ]; then
-        resolve_oc_state_instance_dir "$HOST_OC_STATE" "$WORKSPACE_DIR" "$(basename "$WORKSPACE_DIR")"
+    if [ "$OPENCODE_CHANNEL" = "v2" ] || [ "$HISTORY_ISOLATION_VALUE" = "workspace" ]; then
+        resolve_oc_state_instance_dir "$HOST_OC_STATE" "$WORKSPACE_DIR" "$(basename "$WORKSPACE_DIR")" \
+            "$([ "$HISTORY_ISOLATION_VALUE" = "workspace" ] && echo true || echo false)"
         STATE_MOUNT_ARGS=(
             -v "${OC_STATE_INSTANCE_DIR}:/home/${USERNAME}/.local/state/opencode"
             -v "${HOST_OC_STATE}/locks:/home/${USERNAME}/.local/state/opencode/locks"
@@ -2728,6 +2913,18 @@ main() {
         fi
     fi
 
+    # Session history: per-workspace copies, or the shared host stores
+    local HISTORY_KEY="" HISTORY_DIR="" HISTORY_CHECK_DIRS="" CLAUDE_HISTORY_PRIVATE=""
+    local OC_DATA_MOUNT_ARGS=(-v "${HOST_OC_DATA}:/home/${USERNAME}/.local/share/opencode")
+    local CLAUDE_HISTORY_MOUNT_ARGS=()
+    if [ "$HISTORY_ISOLATION_VALUE" = "workspace" ]; then
+        local CLAUDE_HISTORY_SRC=""
+        if [ "$ENABLE_CLAUDE_CLI" = "true" ]; then
+            CLAUDE_HISTORY_SRC="${HOST_CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+        fi
+        prepare_history_isolation "$IMAGE_NAME" "$CLAUDE_HISTORY_SRC"
+    fi
+
     # Resolve TZ from env/.env with Edmonton default
     local TZ_VALUE="${TZ:-}"
     if [ -z "$TZ_VALUE" ]; then
@@ -2848,7 +3045,12 @@ main() {
         if [ -n "$HOST_OPENCODE_CONFIG_DIR" ]; then
             echo "   - [OCConfig] ${HOST_OPENCODE_CONFIG_DIR} → /home/${USERNAME}/.config/opencode"
         fi
-        echo "   - [OCData]   ${HOST_OC_DATA} → /home/${USERNAME}/.local/share/opencode"
+        if [ -n "$HISTORY_DIR" ]; then
+            echo "   - [OCData]   ${HISTORY_DIR}/opencode${OC_DIR_SUFFIX} → /home/${USERNAME}/.local/share/opencode (this workspace's history)"
+            echo "   - [OCAuth]   ${HOST_OC_DATA}/auth.json → /home/${USERNAME}/.local/share/opencode/auth.json (shared logins)"
+        else
+            echo "   - [OCData]   ${HOST_OC_DATA} → /home/${USERNAME}/.local/share/opencode (history of all projects)"
+        fi
         if [ -n "$OC_STATE_INSTANCE_DIR" ]; then
             echo "   - [OCState]  ${OC_STATE_INSTANCE_DIR} → /home/${USERNAME}/.local/state/opencode"
             echo "   - [OCLocks]  ${HOST_OC_STATE}/locks → /home/${USERNAME}/.local/state/opencode/locks"
@@ -2864,6 +3066,14 @@ main() {
         elif [ "$ENABLE_CLAUDE_CLI" = "true" ]; then
             echo "   - [ClaudeCfg]  ${HOME}/.claude → /home/${USERNAME}/.claude"
             echo "   - [ClaudeJSON] ${HOME}/.claude.json → /home/${USERNAME}/.claude.json"
+        fi
+        if [ -n "$CLAUDE_HISTORY_PRIVATE" ]; then
+            echo "   - [ClaudeHist] this workspace's Claude Code history:"
+            local hist_mount
+            for hist_mount in "${CLAUDE_HISTORY_MOUNT_ARGS[@]}"; do
+                [ "$hist_mount" = "-v" ] && continue
+                echo "       ${hist_mount%%:*} → ${hist_mount#*:}"
+            done
         fi
         if [ "$ENABLE_DOCKER" = "true" ] && [ -n "$DOCKER_DATA_VOLUME" ]; then
             echo "   - [DockerData] volume ${DOCKER_DATA_VOLUME} → /var/lib/docker"
@@ -2942,6 +3152,9 @@ main() {
         -e CODEBOX_DOCKER_PERSISTENT="$([ "$ENABLE_DOCKER" = true ] && [ -n "$DOCKER_DATA_VOLUME" ] && echo 1 || true)"
         -e CODEBOX_OPENCODE_CONFIG="$([ -n "$HOST_OPENCODE_CONFIG_DIR" ] && echo host || echo ephemeral)"
         -e CODEBOX_GPU="$GPU_KIND"
+        -e CODEBOX_HISTORY="$HISTORY_ISOLATION_VALUE"
+        -e CODEBOX_HISTORY_KEY="$HISTORY_KEY"
+        -e CODEBOX_HISTORY_DIRS="$HISTORY_CHECK_DIRS"
     )
 
     echo "---------------------------------------------------------------"
@@ -3025,10 +3238,11 @@ main() {
         -v "$WORKSPACE_DIR:$CONTAINER_WORKDIR"
         "${EXCLUDE_ARGS[@]}"
         "${CONFIG_MOUNT_ARGS[@]}"
-        -v "${HOST_OC_DATA}:/home/${USERNAME}/.local/share/opencode"
+        "${OC_DATA_MOUNT_ARGS[@]}"
         "${STATE_MOUNT_ARGS[@]}"
         -v "${HOST_OC_CACHE}:/home/${USERNAME}/.cache/opencode"
         "${CLAUDE_MOUNT_ARGS[@]}"
+        "${CLAUDE_HISTORY_MOUNT_ARGS[@]}"
         "${TOOLS_MOUNT_ARGS[@]}"
         "${TOOLS_SERVICE_ARGS[@]}"
         -e TERM="$TERM"

@@ -1,10 +1,76 @@
 #!/bin/bash
 set -e
 
+# Hidden workspace paths (--exclude / .codeboxignore, one per line in
+# CODEBOX_EXCLUDES) that are still visible: a directory with entries or a
+# non-empty file. codebox.sh covers each with an empty read-only mount, but
+# under Sysbox the workspace bind mount can end up on top of those mounts.
+codebox_exposed_excludes() {
+    local rel path
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        path="${CODEBOX_WORKSPACE:-$PWD}/$rel"
+        if [ -d "$path" ]; then
+            [ -z "$(ls -A -- "$path" 2>/dev/null)" ] || printf '%s\n' "$rel"
+        elif [ -s "$path" ]; then
+            printf '%s\n' "$rel"
+        fi
+    done <<< "${CODEBOX_EXCLUDES:-}"
+}
+
+codebox_require_hidden_excludes() {
+    local exposed
+    exposed=$(codebox_exposed_excludes)
+    if [ -n "$exposed" ]; then
+        echo "🛑 Error: these workspace paths should be hidden but are visible in the container:" >&2
+        printf '%s\n' "$exposed" | sed 's/^/   /' >&2
+        echo "   Refusing to start." >&2
+        exit 1
+    fi
+}
+
+# History isolation (HISTORY_ISOLATION=workspace): codebox.sh covers the
+# shared history stores with this workspace's copies, each marked with
+# .codebox-history holding CODEBOX_HISTORY_KEY. A missing or different marker
+# means the shared store shows through (a runtime that orders the nested
+# mounts differently), so other projects' history would be visible.
+codebox_require_private_history() {
+    local dir exposed=""
+    [ -n "${CODEBOX_HISTORY_KEY:-}" ] || return 0
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        if [ "$(cat -- "$dir/.codebox-history" 2>/dev/null)" != "$CODEBOX_HISTORY_KEY" ]; then
+            exposed="$exposed$dir"$'\n'
+        fi
+    done <<< "${CODEBOX_HISTORY_DIRS:-}"
+    if [ -n "$exposed" ]; then
+        echo "🛑 Error: these paths should hold only this workspace's history but show the shared store:" >&2
+        printf '%s' "$exposed" | sed 's/^/   /' >&2
+        echo "   Refusing to start. Set HISTORY_ISOLATION=shared to start without history isolation." >&2
+        exit 1
+    fi
+}
+
 # Docker-in-Docker (ENABLE_DOCKER=true under Sysbox): codebox.sh starts the
 # container as root so a private Docker daemon can run here, isolated from the
 # host daemon. Start it, then re-run this script as the non-root user.
 if [ "${CODEBOX_DOCKERD:-}" = "1" ] && [ "$(id -u)" = "0" ]; then
+    # Cover hidden paths the runtime left visible, before anything else runs.
+    # The user this script drops to has no capabilities, so cannot unmount them.
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        path="${CODEBOX_WORKSPACE:-$PWD}/$rel"
+        if [ -d "$path" ]; then
+            mount -t tmpfs -o ro,size=4k,mode=0555 codebox-hidden "$path" \
+                || echo "⚠️  Warning: could not hide $rel" >&2
+        else
+            { mount --bind /dev/null "$path" && mount -o remount,bind,ro "$path"; } \
+                || echo "⚠️  Warning: could not hide $rel" >&2
+        fi
+    done < <(codebox_exposed_excludes)
+    unset rel path
+    codebox_require_hidden_excludes
+
     dockerd_log=/var/log/codebox-dockerd.log
     dockerd > "$dockerd_log" 2>&1 &
     dockerd_pid=$!
@@ -29,6 +95,9 @@ if [ "${CODEBOX_DOCKERD:-}" = "1" ] && [ "$(id -u)" = "0" ]; then
     unset CODEBOX_DOCKERD
     exec setpriv --reuid "$(id -u "$user")" --regid "$(id -g "$user")" --init-groups -- "$0" "$@"
 fi
+
+codebox_require_hidden_excludes
+codebox_require_private_history
 
 # OpenCode removes OPENCODE_SERVER_PASSWORD from the shells it starts for the
 # agent, so keep a private copy for codebox-send. It lives in the container's

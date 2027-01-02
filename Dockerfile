@@ -306,6 +306,14 @@ COPY --chown=root:root exchange.py /usr/local/lib/codebox/exchange.py
 RUN chmod 0755 /usr/local/lib/codebox && chmod 0644 /usr/local/lib/codebox/exchange.py
 
 # ========================================
+# History migration (HISTORY_ISOLATION=workspace), run by codebox.sh in a
+# short-lived container to copy a workspace's history out of the shared
+# stores. Root-owned and read-only.
+# ========================================
+COPY --chown=root:root history-migrate.py /usr/local/lib/codebox/history-migrate.py
+RUN chmod 0644 /usr/local/lib/codebox/history-migrate.py
+
+# ========================================
 # Copy the shared tools installer and its built-in recipes. The store itself
 # lives on the host and is mounted at /opt/codebox/tools (read-only for agents,
 # read-write only for `codebox tools install`). Root-owned and read-only.
@@ -456,11 +464,11 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 # ========================================
 # Revision of the scripts baked into the image (entrypoint.sh, codebox-send,
 # codebox-context, exchange.py and its clients, tools-installer.py and its
-# recipes, tools-service.py, codebox-tools and the permission gates,
+# recipes, tools-service.py, history-migrate.py, codebox-tools and the permission gates,
 # docker.bashrc). codebox.sh rebuilds the image when this differs from its
 # CODEBOX_IMAGE_REV.
 # ========================================
-ENV CODEBOX_IMAGE_REV=15
+ENV CODEBOX_IMAGE_REV=18
 
 # ========================================
 # Set OpenCode as the entrypoint
